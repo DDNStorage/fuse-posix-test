@@ -1,0 +1,251 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * fuse_posix: quick and dirty POSIX conformance checks for a mounted file
+ * system, on one node and across two nodes (or two mounts) of the same fs.
+ */
+#ifndef FP_H
+#define FP_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#define _FILE_OFFSET_BITS 64
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+
+/* POSIX.1-2024, IEEE Std 1003.1-2024, The Open Group Base Specifications Issue 8 */
+#define POSIX_URL "https://pubs.opengroup.org/onlinepubs/9799919799/"
+#define MAN_URL   "https://man7.org/linux/man-pages/"
+
+enum { R_PASS, R_FAIL, R_WARN, R_SKIP, R_NRES };
+
+#define T_LINUX  0x01	/* Linux behaviour that POSIX does not require */
+#define T_ROOT   0x02	/* needs euid 0 */
+#define T_REMOTE 0x04	/* needs the peer (-p) */
+
+struct test {
+	const char *name;
+	int (*fn)(void);
+	unsigned flags;
+	const char *where;	/* where in the standard */
+	const char *ref;	/* page below POSIX_URL, or "man..." below MAN_URL */
+	const char *req;	/* the requirement, paraphrased */
+};
+
+#define NOBODY  65534
+#define NOBODY2 65533
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+extern char g_msg[4096];
+extern int g_soft;
+extern int g_tsdelay_ms, g_timeout, g_fsx_ops, g_verbose;
+extern unsigned g_seed;
+extern long g_ps;
+extern bool g_noatime;
+extern char g_rdir[512];
+extern bool g_have_peer, g_peer_dead;
+
+/* ------------------------------------------------------------ results */
+
+void setmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void addmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+const char *en(int e);
+const char *errlist(const int *l, int n);
+int errin(int e, const int *l, int n);
+
+#define FAIL(...) do { setmsg(__VA_ARGS__); return R_FAIL; } while (0)
+#define SKIP(...) do { setmsg(__VA_ARGS__); return R_SKIP; } while (0)
+#define SOFT(...) do { addmsg(__VA_ARGS__); g_soft = 1; } while (0)
+#define DONE()    return g_soft ? R_WARN : R_PASS
+#define CHECK(c, ...) do { if (!(c)) FAIL(__VA_ARGS__); } while (0)
+
+/* run a call returning <0 on error; fail the test on error, yield the value */
+#define TRY(x) ({							\
+	long _r = (long)(x);						\
+	if (_r < 0)							\
+		FAIL("line %d: %s: %s", __LINE__, #x, en(errno));	\
+	_r; })
+
+/* the call must fail with one of the listed errno values */
+#define EXPECT_ERR(x, ...) do {						\
+	const int _ok[] = { __VA_ARGS__ };				\
+	errno = 0;							\
+	long _r = (long)(x);						\
+	int _e = errno;							\
+	if (_r != -1)							\
+		FAIL("line %d: %s returned %ld, expected %s", __LINE__,	\
+		     #x, _r, errlist(_ok, ARRAY_SIZE(_ok)));		\
+	if (!errin(_e, _ok, ARRAY_SIZE(_ok)))				\
+		FAIL("line %d: %s failed with %s, expected %s",		\
+		     __LINE__, #x, en(_e),				\
+		     errlist(_ok, ARRAY_SIZE(_ok)));			\
+} while (0)
+
+#define TSF "%lld.%09ld"
+#define TSA(t) (long long)(t).tv_sec, (long)(t).tv_nsec
+#define TS_NEWER(a, b, f, what) do {					\
+	if (tscmp((b).f, (a).f) <= 0)					\
+		FAIL("%s: " #f " not updated (" TSF " -> " TSF ")",	\
+		     what, TSA((a).f), TSA((b).f));			\
+} while (0)
+#define TS_SAME(a, b, f, what) do {					\
+	if (tscmp((b).f, (a).f) != 0)					\
+		FAIL("%s: " #f " changed (" TSF " -> " TSF ")",		\
+		     what, TSA((a).f), TSA((b).f));			\
+} while (0)
+
+/* as root, permission bits never deny: become nobody for DAC checks */
+#define NEED_UNPRIV() do {						\
+	if (geteuid() == 0) {						\
+		if (drop_to(NOBODY, NOBODY))				\
+			FAIL("cannot drop to uid %d: %s", NOBODY,	\
+			     en(errno));				\
+		if (access(".", W_OK | X_OK))				\
+			SKIP("uid %d cannot use the test dir (%s); "	\
+			     "mount with allow_other", NOBODY,		\
+			     en(errno));				\
+	}								\
+} while (0)
+
+/* ------------------------------------------------------------ helpers */
+
+int mkfile(const char *p, const void *buf, size_t len);
+int mkfile_c(const char *p, int c, size_t len);
+ssize_t readfile(const char *p, void *buf, size_t max);
+ssize_t pread_full(int fd, void *buf, size_t len, off_t off);
+long first_not(const void *b, int c, size_t len);
+long memdiff(const void *a, const void *b, size_t len);
+void pattern(void *b, size_t n, uint64_t seed);
+void rnd_seed(uint64_t s);
+uint64_t rnd(void);
+void fill_rnd(void *b, size_t n);
+void tsleep(void);
+int tscmp(struct timespec a, struct timespec b);
+double now_s(void);
+int drop_to(uid_t u, gid_t g);
+int count_entries(const char *dir, char *first, size_t fl);
+int probe_access(volatile char *p, int write);
+int safe_copy(void *dst, const void *src, size_t len);
+int lk(int fd, int cmd, short type, off_t start, off_t len);
+int lk_get(int fd, short type, off_t start, off_t len, struct flock *out);
+int in_child(int (*fn)(void *), void *arg);
+
+/* loops run on both nodes at the same time; return count or -errno */
+long append_loop(int fd, long n, int reclen, int id);
+long block_loop(int fd, long nblocks, long bs, int parity, long iters, int tag);
+long write_loop(int fd, off_t off, size_t len, long count, int byte);
+long counter_loop(const char *path, long count, int kind);
+long open_loop(const char *path, long ms, long expect_len,
+	       long *enoent, long *other, long *bad);
+long rename_loop(const char *prefix, const char *target, long ms);
+long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn);
+int verify_append(const char *path, int nw, long n, int reclen);
+
+int fsx_run(bool two_nodes);
+
+/* io.c: whole-range read/write through one kernel I/O path */
+enum { IOM_SYS, IOM_VEC2, IOM_AIO, IOM_SPLICE, IOM_SENDFILE, IOM_NR };
+extern const char *const iom_name[IOM_NR];
+ssize_t io_rw(int m, int fd, void *buf, size_t len, off_t off, bool wr);
+
+/* t_io.c helpers shared with t_mmap.c */
+void *amalloc(size_t n);
+int map_check(const char *what, const unsigned char *map, const unsigned char *model,
+	      size_t len);
+int read_cmp(int fd, const unsigned char *model, size_t size, size_t cap, const char *what);
+int r_read_cmp(int rf, const unsigned char *model, size_t size, size_t cap, const char *what);
+
+/* ------------------------------------------------------------ peer */
+
+int peer_connect(const char *spec, const char *rbin);
+int peer_hello(char *info, size_t len);
+int peer_reset(void);
+void serve(int in, int out, const char *root) __attribute__((noreturn));
+int listen_serve(const char *spec, const char *root);
+bool rready(void);
+
+/* r_*: the same call executed by the peer on g_rdir/<path>; -1 + errno */
+int r_open(const char *p, int flags, mode_t mode);
+long r_open_send(const char *p, int flags, mode_t mode);
+long r_wait(long seq, int64_t v[16]);
+int r_close(int fd);
+ssize_t r_pread(int fd, void *b, size_t n, off_t off);
+ssize_t r_pread_full(int fd, void *b, size_t n, off_t off);
+ssize_t r_pwrite(int fd, const void *b, size_t n, off_t off);
+ssize_t r_write(int fd, const void *b, size_t n);
+int r_ftruncate(int fd, off_t len);
+int r_truncate(const char *p, off_t len);
+int r_fsync(int fd);
+int r_stat(const char *p, struct stat *st);
+int r_lstat(const char *p, struct stat *st);
+int r_fstat(int fd, struct stat *st);
+int r_unlink(const char *p);
+int r_rmdir(const char *p);
+int r_mkdir(const char *p, mode_t mode);
+long r_mkdir_send(const char *p, mode_t mode);
+int r_rename(const char *a, const char *b);
+int r_link(const char *a, const char *b);
+int r_symlink(const char *target, const char *lp);
+ssize_t r_readlink(const char *p, char *buf, size_t sz);
+int r_chmod(const char *p, mode_t mode);
+int r_chown(const char *p, uid_t u, gid_t g);
+int r_utimens(const char *p, const struct timespec ts[2]);
+struct rdent { uint64_t ino; unsigned char type; char name[256]; };
+int r_readdir(const char *p, struct rdent **out);
+enum { RL_SETLK = 1, RL_SETLKW, RL_GETLK, RL_OFD_SETLK, RL_OFD_SETLKW, RL_OFD_GETLK };
+int r_lock(int fd, int cmd, short type, off_t start, off_t len, struct flock *out);
+long r_lock_send(int fd, int cmd, short type, off_t start, off_t len);
+int r_flock(int fd, int op);
+int r_mmap(int fd, size_t len, int rw, off_t off);
+ssize_t r_mread(int id, size_t off, void *b, size_t n);
+ssize_t r_mwrite(int id, size_t off, const void *b, size_t n);
+int r_msync(int id, int flags);
+int r_munmap(int id);
+int r_setxattr(const char *p, const char *name, const void *v, size_t n, int flags);
+ssize_t r_getxattr(const char *p, const char *name, void *v, size_t n);
+int r_removexattr(const char *p, const char *name);
+int r_mkfile(const char *p, const void *b, size_t n);
+long r_append_loop_send(int fd, long n, int reclen, int id);
+long r_block_loop_send(int fd, long nb, long bs, int parity, long iters, int tag);
+long r_write_loop_send(int fd, off_t off, size_t len, long count, int byte);
+long r_counter_loop_send(const char *p, long count, int kind);
+long r_open_loop_send(const char *p, long ms, long expect_len);
+long r_rename_loop_send(const char *prefix, const char *target, long ms);
+long r_read_torn_send(int fd, off_t off, size_t len, long ms);
+ssize_t r_iorw(int m, int fd, void *b, size_t n, off_t off, bool wr);
+ssize_t r_copy_file_range(int fi, off_t *oi, int fo, off_t *oo, size_t len, unsigned flags);
+int r_fallocate(int fd, int mode, off_t off, off_t len);
+int r_statx(const char *p, int fd, int flags, unsigned mask, struct statx *sx);
+long r_exec_send(const char *p, int code, int ms);
+int r_exec(const char *p, int code, int ms);
+int r_mlock(int id, int lock);
+int r_mmap_private(int fd, size_t len, off_t off);
+
+#endif

@@ -1,0 +1,73 @@
+fuse_posix: quick POSIX.1-2024 conformance checks for a mounted file system,
+on one node and across two nodes of the same distributed file system.
+
+Build:  make
+
+Single node:
+    ./fuse_posix /mnt/redfs/scratch
+
+Two nodes (the remote.* tests).  -p names the SAME directory as seen by a
+second client: its own kernel, page cache and FUSE connection.
+
+    # second node over ssh (fuse_posix must exist at the same path there, or -S)
+    ./fuse_posix -p node2:/mnt/redfs/scratch /mnt/redfs/scratch
+
+    # second node without ssh
+    node2$ ./fuse_posix --listen 47123 /mnt/redfs/scratch    (unauthenticated)
+    node1$ ./fuse_posix -p tcp:node2:47123 /mnt/redfs/scratch
+
+    # second mount on the same host
+    ./fuse_posix -p /mnt/redfs2/scratch /mnt/redfs/scratch
+
+Test groups, run in this order:
+    remote.*       two nodes: data, size, names, attributes, locks, fsx
+    remote.mmap_*  two nodes: mappings against the other node's writes,
+                   truncates and stores; lost updates from stale pages;
+                   long-lived mappings on both nodes against one model
+    remote.io_* and the rest of the remote_io set
+                   two nodes: preadv2, native AIO (also O_DIRECT), splice,
+                   sendfile, copy_file_range, fallocate, statx, exec and
+                   ETXTBSY
+    local          open, rw, trunc, dir, rename, link, perm, time, stat,
+                   lock, xattr, fsx, basic mmap
+    mmap.*         long-lived mapping, multiple mappings, growth, msync,
+                   mprotect, mremap, madvise, mlock, MAP_FIXED, holes, errors
+    io.*, stat.statx, exec.*
+                   the kernel I/O paths, POSIX AIO, copy_file_range,
+                   reflink, fallocate modes, statx, exec and ETXTBSY
+
+The peer must run the same build: the protocol carries a version and a
+mismatch stops the run with "rebuild fuse_posix on node B".  exec tests run a
+copy of the fuse_posix binary from the tested directory (fuse_posix --probe),
+so a noexec mount skips them; remote.exec_* needs node B to run node A's
+binary (same architecture).
+
+Each test runs in a forked child, in its own directory DIR/fuse_posix.PID/NAME.
+Remote operations run in a server process on node B; node A waits for each
+reply before its next call, so POSIX gives one answer: what a single system
+would return.  Concurrent tests run both nodes at once.
+
+Results:
+    PASS  conforms
+    FAIL  violates the cited requirement
+    WARN  allowed by POSIX or a documented Linux deviation, but notable
+          (e.g. visible only after msync, torn large reads)
+    SKIP  needs root, a peer, or a feature the fs lacks
+
+FAIL and WARN print the requirement and the POSIX (or man7 for [Linux]
+tests) URL.  -l lists every test with its reference, -v prints them always.
+
+Useful options:
+    -f remote,mmap    run only tests whose name contains a word
+    -x fsx            skip tests
+    -P                POSIX only, skip [Linux] tests
+    -s SEED           repeat a run (fsx prints its seed and op history)
+    -n OPS            fsx and long-lived mmap length (default 2000)
+    -T SEC            per-test timeout (default 120)
+    -k                keep test directories
+
+Root runs the ownership and set-id tests; DAC tests then run as uid 65534,
+which needs allow_other on a FUSE mount.
+
+Exit status: 0 no FAIL, 1 at least one FAIL, 2 setup error (including a
+peer that does not see the marker file node A wrote).

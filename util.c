@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "fp.h"
+
+const char *en(int e)
+{
+	const char *s = strerrorname_np(e);
+
+	return s ? s : "E?";
+}
+
+void setmsg(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(g_msg, sizeof(g_msg), fmt, ap);
+	va_end(ap);
+}
+
+void addmsg(const char *fmt, ...)
+{
+	size_t l = strlen(g_msg);
+	va_list ap;
+
+	if (l && l < sizeof(g_msg) - 3) {
+		strcpy(g_msg + l, "; ");
+		l += 2;
+	}
+	if (l >= sizeof(g_msg) - 1)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(g_msg + l, sizeof(g_msg) - l, fmt, ap);
+	va_end(ap);
+}
+
+int errin(int e, const int *l, int n)
+{
+	for (int i = 0; i < n; i++)
+		if (l[i] == e)
+			return 1;
+	return 0;
+}
+
+const char *errlist(const int *l, int n)
+{
+	static char b[256];
+
+	b[0] = 0;
+	for (int i = 0; i < n; i++) {
+		if (i)
+			strcat(b, " or ");
+		strcat(b, en(l[i]));
+	}
+	return b;
+}
+
+int mkfile(const char *p, const void *buf, size_t len)
+{
+	int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	if (fd < 0)
+		return -1;
+	if (len && write(fd, buf, len) != (ssize_t)len) {
+		int e = errno ? errno : EIO;
+
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	return close(fd);
+}
+
+int mkfile_c(const char *p, int c, size_t len)
+{
+	char *b = malloc(len ? len : 1);
+	int r, e;
+
+	memset(b, c, len);
+	r = mkfile(p, b, len);
+	e = errno;
+	free(b);
+	errno = e;
+	return r;
+}
+
+ssize_t pread_full(int fd, void *buf, size_t len, off_t off)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t k = pread(fd, (char *)buf + done, len - done, off + done);
+
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k < 0)
+			return -1;
+		if (k == 0)
+			break;
+		done += k;
+	}
+	return done;
+}
+
+ssize_t readfile(const char *p, void *buf, size_t max)
+{
+	int fd = open(p, O_RDONLY);
+	ssize_t k;
+	int e;
+
+	if (fd < 0)
+		return -1;
+	k = pread_full(fd, buf, max, 0);
+	e = errno;
+	close(fd);
+	errno = e;
+	return k;
+}
+
+long first_not(const void *b, int c, size_t len)
+{
+	const unsigned char *p = b;
+
+	for (size_t i = 0; i < len; i++)
+		if (p[i] != (unsigned char)c)
+			return (long)i;
+	return -1;
+}
+
+long memdiff(const void *a, const void *b, size_t len)
+{
+	const unsigned char *x = a, *y = b;
+
+	for (size_t i = 0; i < len; i++)
+		if (x[i] != y[i])
+			return (long)i;
+	return -1;
+}
+
+static uint64_t s_rng = 88172645463325252ull;
+
+uint64_t rnd(void)
+{
+	s_rng ^= s_rng << 13;
+	s_rng ^= s_rng >> 7;
+	s_rng ^= s_rng << 17;
+	return s_rng;
+}
+
+void rnd_seed(uint64_t s)
+{
+	s_rng = s ? s : 88172645463325252ull;
+	for (int i = 0; i < 8; i++)
+		rnd();
+}
+
+void fill_rnd(void *b, size_t n)
+{
+	unsigned char *p = b;
+	size_t i = 0;
+
+	for (; i + 8 <= n; i += 8) {
+		uint64_t x = rnd();
+
+		memcpy(p + i, &x, 8);
+	}
+	for (; i < n; i++)
+		p[i] = (unsigned char)rnd();
+}
+
+void pattern(void *b, size_t n, uint64_t seed)
+{
+	uint64_t save = s_rng;
+
+	rnd_seed(seed * 0x9E3779B97F4A7C15ull + 1);
+	fill_rnd(b, n);
+	s_rng = save;
+}
+
+void tsleep(void)
+{
+	if (g_tsdelay_ms > 0)
+		usleep(g_tsdelay_ms * 1000);
+}
+
+int tscmp(struct timespec a, struct timespec b)
+{
+	if (a.tv_sec != b.tv_sec)
+		return a.tv_sec < b.tv_sec ? -1 : 1;
+	if (a.tv_nsec != b.tv_nsec)
+		return a.tv_nsec < b.tv_nsec ? -1 : 1;
+	return 0;
+}
+
+double now_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+int drop_to(uid_t u, gid_t g)
+{
+	if (setgroups(0, NULL) || setresgid(g, g, g) || setresuid(u, u, u))
+		return -1;
+	return 0;
+}
+
+int count_entries(const char *dir, char *first, size_t fl)
+{
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	int n = 0;
+
+	if (!d)
+		return -1;
+	if (first && fl)
+		first[0] = 0;
+	while ((de = readdir(d))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (!n && first)
+			snprintf(first, fl, "%s", de->d_name);
+		n++;
+	}
+	closedir(d);
+	return n;
+}
+
+static sigjmp_buf s_jb;
+static volatile sig_atomic_t s_sig;
+
+static void sig_jump(int s)
+{
+	s_sig = s;
+	siglongjmp(s_jb, 1);
+}
+
+/* touch *p; 0 if fine, else the signal it raised */
+int probe_access(volatile char *p, int write)
+{
+	struct sigaction sa = { .sa_handler = sig_jump }, obus, osegv;
+
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGBUS, &sa, &obus);
+	sigaction(SIGSEGV, &sa, &osegv);
+	s_sig = 0;
+	if (sigsetjmp(s_jb, 1) == 0) {
+		if (write)
+			*p = 1;
+		else
+			(void)*p;
+	}
+	sigaction(SIGBUS, &obus, NULL);
+	sigaction(SIGSEGV, &osegv, NULL);
+	return s_sig;
+}
+
+/* memcpy that survives SIGBUS/SIGSEGV; 0 if fine, else the signal */
+int safe_copy(void *dst, const void *src, size_t len)
+{
+	struct sigaction sa = { .sa_handler = sig_jump }, obus, osegv;
+
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGBUS, &sa, &obus);
+	sigaction(SIGSEGV, &sa, &osegv);
+	s_sig = 0;
+	if (sigsetjmp(s_jb, 1) == 0)
+		memcpy(dst, src, len);
+	sigaction(SIGBUS, &obus, NULL);
+	sigaction(SIGSEGV, &osegv, NULL);
+	return s_sig;
+}
+
+int lk(int fd, int cmd, short type, off_t start, off_t len)
+{
+	struct flock fl = {
+		.l_type = type, .l_whence = SEEK_SET,
+		.l_start = start, .l_len = len,
+	};
+
+	return fcntl(fd, cmd, &fl);
+}
+
+int lk_get(int fd, short type, off_t start, off_t len, struct flock *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->l_type = type;
+	out->l_whence = SEEK_SET;
+	out->l_start = start;
+	out->l_len = len;
+	return fcntl(fd, F_GETLK, out);
+}
+
+/* run fn in a child process (another POSIX process: its own locks) */
+int in_child(int (*fn)(void *), void *arg)
+{
+	char buf[sizeof(g_msg)];
+	int pfd[2], st;
+	ssize_t n;
+	pid_t pid;
+
+	if (pipe(pfd))
+		FAIL("pipe: %s", en(errno));
+	fflush(NULL);
+	pid = fork();
+	if (pid < 0)
+		FAIL("fork: %s", en(errno));
+	if (pid == 0) {
+		int r;
+
+		close(pfd[0]);
+		g_msg[0] = 0;
+		g_soft = 0;
+		r = fn(arg);
+		if (r == R_PASS && g_soft)
+			r = R_WARN;
+		if (write(pfd[1], g_msg, strlen(g_msg)) < 0)
+			r = R_FAIL;
+		_exit(r);
+	}
+	close(pfd[1]);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	n = read(pfd[0], buf, sizeof(buf) - 1);
+	close(pfd[0]);
+	buf[n > 0 ? n : 0] = 0;
+	if (!WIFEXITED(st))
+		FAIL("child killed by signal %d", WTERMSIG(st));
+	if (WEXITSTATUS(st) == R_WARN)
+		SOFT("%s", buf);
+	else if (buf[0])
+		setmsg("%s", buf);
+	return WEXITSTATUS(st) == R_WARN ? R_PASS : WEXITSTATUS(st);
+}
+
+/* ------------------------------------------------------------ loops */
+
+long append_loop(int fd, long n, int reclen, int id)
+{
+	char rec[512];
+
+	if (reclen > (int)sizeof(rec) || reclen < 16)
+		return -EINVAL;
+	for (long i = 0; i < n; i++) {
+		int k;
+
+		memset(rec, 'a' + id, reclen);
+		k = snprintf(rec, reclen, "W%d:%06ld:", id, i);
+		rec[k] = 'a' + id;
+		rec[reclen - 1] = '\n';
+		ssize_t w = write(fd, rec, reclen);
+		if (w != reclen)
+			return w < 0 ? -errno : -EIO;
+	}
+	return n;
+}
+
+long block_loop(int fd, long nblocks, long bs, int parity, long iters, int tag)
+{
+	char *b = malloc(bs);
+
+	for (long it = 0; it < iters; it++) {
+		memset(b, (tag + it) & 0xff, bs);
+		for (long k = parity; k < nblocks; k += 2) {
+			if (pwrite(fd, b, bs, k * bs) != bs) {
+				int e = errno ? errno : EIO;
+
+				free(b);
+				return -e;
+			}
+		}
+	}
+	free(b);
+	return iters;
+}
+
+long write_loop(int fd, off_t off, size_t len, long count, int byte)
+{
+	char *b = malloc(len);
+
+	memset(b, byte, len);
+	for (long i = 0; i < count; i++) {
+		if (pwrite(fd, b, len, off) != (ssize_t)len) {
+			int e = errno ? errno : EIO;
+
+			free(b);
+			return -e;
+		}
+	}
+	free(b);
+	return count;
+}
+
+/* lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock */
+long counter_loop(const char *path, long count, int kind)
+{
+	int fd = open(path, O_RDWR);
+	long i;
+
+	if (fd < 0)
+		return -errno;
+	for (i = 0; i < count; i++) {
+		char b[24] = { 0 };
+		long v;
+
+		if (kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) : flock(fd, LOCK_EX))
+			goto err;
+		if (pread(fd, b, 16, 0) < 0)
+			goto err;
+		v = strtol(b, NULL, 10);
+		snprintf(b, sizeof(b), "%-16ld", v + 1);
+		if (pwrite(fd, b, 16, 0) != 16)
+			goto err;
+		if (kind == 0 ? lk(fd, F_SETLK, F_UNLCK, 0, 0) : flock(fd, LOCK_UN))
+			goto err;
+	}
+	close(fd);
+	return count;
+err:
+	i = errno ? -errno : -EIO;
+	close(fd);
+	return i;
+}
+
+long open_loop(const char *path, long ms, long expect_len,
+	       long *enoent, long *other, long *bad)
+{
+	double end = now_s() + ms / 1000.0;
+	char b[64];
+	long n = 0;
+
+	*enoent = *other = *bad = 0;
+	while (now_s() < end) {
+		int fd = open(path, O_RDONLY);
+
+		n++;
+		if (fd < 0) {
+			if (errno != ENOENT) {
+				*other = errno;		/* first other error stops the loop */
+				break;
+			}
+			(*enoent)++;
+			continue;
+		}
+		if (read(fd, b, sizeof(b)) != expect_len)
+			(*bad)++;
+		close(fd);
+	}
+	return n;
+}
+
+long rename_loop(const char *prefix, const char *target, long ms)
+{
+	double end = now_s() + ms / 1000.0;
+	char tmp[300], val[16];
+	long i = 0;
+
+	while (now_s() < end) {
+		snprintf(tmp, sizeof(tmp), "%s%ld", prefix, i);
+		snprintf(val, sizeof(val), "V%07ld", i % 10000000);
+		if (mkfile(tmp, val, 8) || rename(tmp, target))
+			return -errno;
+		i++;
+	}
+	return i;
+}
+
+long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn)
+{
+	double end = now_s() + ms / 1000.0;
+	char *b = malloc(len);
+	long n = 0;
+
+	*torn = 0;
+	while (now_s() < end) {
+		if (pread_full(fd, b, len, off) != (ssize_t)len) {
+			free(b);
+			return -EIO;
+		}
+		n++;
+		if (first_not(b, b[0], len) >= 0)
+			(*torn)++;
+	}
+	free(b);
+	return n;
+}
+
+/* records written by append_loop() of nw writers must all be intact */
+int verify_append(const char *path, int nw, long n, int reclen)
+{
+	size_t want = (size_t)nw * n * reclen;
+	long next[16] = { 0 };
+	struct stat st;
+	char *b;
+
+	TRY(stat(path, &st));
+	CHECK((size_t)st.st_size == want,
+	      "size %lld after %d x %ld appends of %d bytes, want %zu: appends overwrote each other",
+	      (long long)st.st_size, nw, n, reclen, want);
+	b = malloc(want + 1);
+	CHECK(readfile(path, b, want + 1) == (ssize_t)want, "short read of %s", path);
+	for (size_t k = 0; k < want / reclen; k++) {
+		char *r = b + k * reclen;
+		long i;
+		int w;
+
+		if (sscanf(r, "W%d:%06ld:", &w, &i) != 2 || w < 0 || w >= nw)
+			FAIL("record %zu at offset %zu is garbage: '%.10s'", k, k * reclen, r);
+		if (first_not(r + 10, 'a' + w, reclen - 11) >= 0 || r[reclen - 1] != '\n')
+			FAIL("record %zu (writer %d seq %ld) at offset %zu is torn", k, w, i, k * reclen);
+		if (i != next[w])
+			FAIL("writer %d: seq %ld at offset %zu where %ld was due (lost or reordered append)",
+			     w, i, k * reclen, next[w]);
+		next[w]++;
+	}
+	free(b);
+	return R_PASS;
+}
