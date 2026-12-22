@@ -43,9 +43,11 @@ Test groups, run in this order:
                    mprotect, mremap, madvise, mlock, MAP_FIXED, holes, errors
     mmap races     threads pwrite() and store into the same pages (holetest,
                    xfstests generic/344 and 346), also under a child calling
-                   statx(AT_STATX_FORCE_SYNC); O_DIRECT writes of pages a
-                   store just dirtied; stores after shrink, MS_INVALIDATE
-                   and growth; read() after a mapped store grew the file
+                   statx(AT_STATX_FORCE_SYNC) and with the pwrite()s through
+                   O_DIRECT; stores into the hole a write() beyond EOF left
+                   after a shrink; read() past the old EOF after such a
+                   write(), by what happened to the old EOF page; rw.fsx's
+                   failing ops replayed
     io.*, stat.statx, exec.*
                    the kernel I/O paths, POSIX AIO, copy_file_range,
                    reflink, fallocate modes, statx, exec and ETXTBSY
