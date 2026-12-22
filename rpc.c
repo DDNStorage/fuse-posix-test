@@ -14,7 +14,7 @@
 #include <sys/prctl.h>
 
 #define RPC_MAGIC 0x46505031u
-#define RPC_VERSION 3		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 4		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -28,7 +28,7 @@ enum {
 	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL,
 	/* from here on the ops return -errno */
 	ROP_APPEND_LOOP, ROP_BLOCK_LOOP, ROP_WRITE_LOOP, ROP_COUNTER_LOOP,
-	ROP_OPEN_LOOP, ROP_RENAME_LOOP, ROP_READ_TORN,
+	ROP_OPEN_LOOP, ROP_RENAME_LOOP, ROP_READ_TORN, ROP_RACE_LOOP,
 };
 
 struct rreq {
@@ -887,6 +887,9 @@ void serve(int in, int out, const char *root)
 			r.v[0] = torn;
 			break;
 		}
+		case ROP_RACE_LOOP:
+			ret = race_loop(q.a[0], q.a[1], q.p1, q.p2, q.a[2], q.a[3], q.a[4], q.a[5]);
+			break;
 		default:
 			ret = -1;
 			e = ENOSYS;
@@ -1723,6 +1726,19 @@ long r_read_torn_send(int fd, off_t off, size_t len, long ms)
 	RQ(ROP_READ_TORN);
 	(void)r;
 	q.a[0] = fd; q.a[1] = off; q.a[2] = len; q.a[3] = ms;
+	return rsend(&q, NULL, 0);
+}
+
+long r_race_loop_send(int kind, int fd, const char *p, const char *stop, off_t off, size_t len, int byte,
+		      long ms)
+{
+	RQ(ROP_RACE_LOOP);
+	(void)r;
+	if (p)
+		rpath(q.p1, p);
+	if (stop)
+		rpath(q.p2, stop);
+	q.a[0] = kind; q.a[1] = fd; q.a[2] = off; q.a[3] = len; q.a[4] = byte; q.a[5] = ms;
 	return rsend(&q, NULL, 0);
 }
 

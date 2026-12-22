@@ -499,6 +499,38 @@ long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn)
 	return n;
 }
 
+long race_loop(int kind, int fd, const char *path, const char *stop, off_t off, size_t len, int byte, long ms)
+{
+	double end = now_s() + ms / 1000.0;
+	char *b = malloc(len ? len : 1);
+	struct statx sx;
+	struct stat st;
+	long n = 0;
+	int e = 0;
+
+	memset(b, byte, len);
+	while (now_s() < end) {
+		if (stop && stop[0] && (n & 15) == 0 && stat(stop, &st) == 0)
+			break;
+		if (kind == RL_STATX) {
+			if (statx(AT_FDCWD, path, AT_STATX_FORCE_SYNC, STATX_BASIC_STATS, &sx)) {
+				e = errno;
+				break;
+			}
+			usleep(500);
+		} else {
+			if (pwrite(fd, b, len, off) != (ssize_t)len ||
+			    (kind == RL_PWRITE2 && pwrite(fd, b, len, off + g_ps) != (ssize_t)len)) {
+				e = errno ? errno : EIO;
+				break;
+			}
+		}
+		n++;
+	}
+	free(b);
+	return e ? -e : n;
+}
+
 /* records written by append_loop() of nw writers must all be intact */
 int verify_append(const char *path, int nw, long n, int reclen)
 {

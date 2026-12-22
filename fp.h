@@ -170,6 +170,10 @@ long open_loop(const char *path, long ms, long expect_len,
 	       long *enoent, long *other, long *bad);
 long rename_loop(const char *prefix, const char *target, long ms);
 long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn);
+/* race_loop kinds: statx(AT_STATX_FORCE_SYNC) on path, pwrite() of len bytes at off,
+   the same at off and off + page size; until the file stop exists or ms passed */
+enum { RL_STATX, RL_PWRITE, RL_PWRITE2 };
+long race_loop(int kind, int fd, const char *path, const char *stop, off_t off, size_t len, int byte, long ms);
 int verify_append(const char *path, int nw, long n, int reclen);
 
 int fsx_run(bool two_nodes);
@@ -256,6 +260,8 @@ long r_counter_loop_send(const char *p, long count, int kind);
 long r_open_loop_send(const char *p, long ms, long expect_len);
 long r_rename_loop_send(const char *prefix, const char *target, long ms);
 long r_read_torn_send(int fd, off_t off, size_t len, long ms);
+long r_race_loop_send(int kind, int fd, const char *p, const char *stop, off_t off, size_t len, int byte,
+		      long ms);
 ssize_t r_iorw(int m, int fd, void *b, size_t n, off_t off, bool wr);
 ssize_t r_copy_file_range(int fi, off_t *oi, int fo, off_t *oo, size_t len, unsigned flags);
 int r_fallocate(int fd, int mode, off_t off, off_t len);
