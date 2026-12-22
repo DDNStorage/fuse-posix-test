@@ -20,7 +20,9 @@ second client: its own kernel, page cache and FUSE connection.
     ./fuse_posix -p /mnt/redfs2/scratch /mnt/redfs/scratch
 
 Test groups, run in this order:
-    remote.*       two nodes: data, size, names, attributes, locks, fsx
+    remote.*       two nodes: data, size, names, attributes, fsx
+    remote.lock_*, remote.flock*
+                   two nodes: fcntl, OFD and flock() locks (see Locks)
     remote.mmap_*  two nodes: mappings against the other node's writes,
                    truncates and stores; lost updates from stale pages;
                    long-lived mappings on both nodes against one model
@@ -29,7 +31,9 @@ Test groups, run in this order:
                    sendfile, copy_file_range, fallocate, statx, exec and
                    ETXTBSY
     local          open, rw, trunc, dir, rename, link, perm, time, stat,
-                   lock, xattr, fsx, basic mmap
+                   xattr, fsx, basic mmap
+    lock.*         the same lock scenarios between two processes of node A,
+                   plus errors, threads and OFD lifetime
     mmap.*         long-lived mapping, multiple mappings, growth, msync,
                    mprotect, mremap, madvise, mlock, MAP_FIXED, holes, errors
     io.*, stat.statx, exec.*
@@ -45,7 +49,56 @@ binary (same architecture).
 Each test runs in a forked child, in its own directory DIR/fuse_posix.PID/NAME.
 Remote operations run in a server process on node B; node A waits for each
 reply before its next call, so POSIX gives one answer: what a single system
-would return.  Concurrent tests run both nodes at once.
+would return.  Concurrent tests run both nodes at once.  Lock tests also send
+a blocking lock call to node B without waiting, so node A can release the lock
+meanwhile, and fork helper processes on node B (more lock owners) whose
+replies the server relays.
+
+Locks (t_lock.c):
+    Most scenarios run twice with the same code: lock.X between process A
+    and process B on node A (B is a local copy of the node B server), and
+    remote.lock_X between node A and node B.  A remote FAIL whose lock.X
+    passes points at the distributed lock state, not at the scenario.
+
+    range      SEEK_CUR/SEEK_END, negative l_len, beyond EOF, to the largest
+               offset; node B resolves SEEK_END against node A's new size
+    replace    split, merge, replace the type byte by byte, failed upgrade
+               keeps the read lock, upgrade and downgrade wake waiters
+    getlk      the blocking lock with range and holder, F_UNLCK otherwise,
+               never the caller's own, l_pid -1 for OFD-owned locks
+    owners     two processes per node are two owners; a child neither
+               inherits nor releases its parent's locks
+    wake       wake on unlock, partial unlock, downgrade, close of another
+               descriptor, the holder's death, the last close of an OFD;
+               no wakeup by an unrelated unlock
+    readers    a writer waits for every reader; waiting readers all proceed
+    eintr      a signal ends F_SETLKW/F_OFD_SETLKW with EINTR and no lock;
+               a waiter killed while it waits leaves nothing behind
+    restart    with SA_RESTART the wait goes on [Linux]
+    deadlock   crossed write locks and two upgrading readers: EDEADLK
+               (optional in POSIX: WARN when only a signal ends the wait)
+    exec       locks survive exec unless exec closes a descriptor of the
+               file (FD_CLOEXEC); an OFD lock goes with its last descriptor
+    ofd_life   OFD conflicts (EAGAIN, also with the caller's own process
+               locks), sharing through dup() and fork(), gone at last close
+    close_now  close() of any descriptor (dup, hard link) or exit releases
+               the locks before it returns, as the other side sees at once
+               (xfstests generic/478)
+    names      hard links, rename() and unlink() do not change locks
+    many       500 locks of one owner, one unlock, close() of all
+    model      random lock/unlock of two owners, process-owned and OFD,
+               checked byte by byte with F_GETLK from both sides (-s, -n)
+    counters   two processes per node increment a counter: no lost updates
+    flock_rules  flock(): LOCK_UN, last close, exit, shared locks, a child's
+               LOCK_UN, independence from fcntl locks (WARN if they
+               interact, as on NFS), EINTR, any open mode [Linux]
+
+    l_pid is compared with a process ID only when the caller and the holder
+    run on one node.  l_pid -1 for OFD-owned locks is checked everywhere; with
+    server-side locks FUSE cannot pass -1 to F_GETLK and reports -1 for every
+    lock to F_OFD_GETLK, so these checks fail without stopping the test.
+    Blocking calls on node B end after 15 s by a signal at the latest; a
+    FUSE server that ignores FUSE_INTERRUPT fails the test instead.
 
 Results:
     PASS  conforms

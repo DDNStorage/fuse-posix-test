@@ -155,6 +155,10 @@ int probe_access(volatile char *p, int write);
 int safe_copy(void *dst, const void *src, size_t len);
 int lk(int fd, int cmd, short type, off_t start, off_t len);
 int lk_get(int fd, short type, off_t start, off_t len, struct flock *out);
+int ofd(int fd, int cmd, short type, off_t start, off_t len);
+void intr_arm(int ms, int restart_ms);
+void intr_disarm(void);
+extern volatile sig_atomic_t g_intr_hits;
 int in_child(int (*fn)(void *), void *arg);
 
 /* loops run on both nodes at the same time; return count or -errno */
@@ -222,7 +226,20 @@ int r_readdir(const char *p, struct rdent **out);
 enum { RL_SETLK = 1, RL_SETLKW, RL_GETLK, RL_OFD_SETLK, RL_OFD_SETLKW, RL_OFD_GETLK };
 int r_lock(int fd, int cmd, short type, off_t start, off_t len, struct flock *out);
 long r_lock_send(int fd, int cmd, short type, off_t start, off_t len);
+int r_lockx(int fd, int cmd, short type, int whence, off_t start, off_t len, int intr_ms,
+	    struct flock *out);
+long r_lockx_send(int fd, int cmd, short type, int whence, off_t start, off_t len, int intr_ms,
+		  int restart_ms);
+long r_lock_wait(long seq, struct flock *out);
 int r_flock(int fd, int op);
+long r_flock_send(int fd, int op, int intr_ms);
+int r_dup(int fd);
+int r_getpid(void);
+int r_fork(bool inherit);
+int r_on(int sub);
+int r_kill(int sub, int sig);
+bool r_done(long seq);
+int lpeer_start(void);
 int r_mmap(int fd, size_t len, int rw, off_t off);
 ssize_t r_mread(int id, size_t off, void *b, size_t n);
 ssize_t r_mwrite(int id, size_t off, const void *b, size_t n);

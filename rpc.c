@@ -14,7 +14,7 @@
 #include <sys/prctl.h>
 
 #define RPC_MAGIC 0x46505031u
-#define RPC_VERSION 2		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 3		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -25,6 +25,7 @@ enum {
 	ROP_READDIR, ROP_LOCK, ROP_FLOCK, ROP_MMAP, ROP_MREAD, ROP_MWRITE,
 	ROP_MSYNC, ROP_MUNMAP, ROP_SETXATTR, ROP_GETXATTR, ROP_REMOVEXATTR,
 	ROP_IORW, ROP_COPY_RANGE, ROP_FALLOCATE, ROP_STATX, ROP_EXEC, ROP_MLOCK,
+	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL,
 	/* from here on the ops return -errno */
 	ROP_APPEND_LOOP, ROP_BLOCK_LOOP, ROP_WRITE_LOOP, ROP_COUNTER_LOOP,
 	ROP_OPEN_LOOP, ROP_RENAME_LOOP, ROP_READ_TORN,
@@ -220,6 +221,210 @@ static struct { void *p; size_t len; } s_maps[64];
 static bool s_open[4096];
 static sigjmp_buf s_jb;
 
+/*
+ * Sub-processes (ROP_FORK): children of the server, each serving its own
+ * requests over a pipe pair, so node B can have more than one process (lock
+ * owner) and one of them can block while the others go on.  The server
+ * forwards ROP_SUB requests without waiting and relays the replies as they
+ * come; the client matches them by sequence number.
+ */
+#define MAXSUB 8
+static struct sub {
+	pid_t pid;
+	int to, from;
+	int npend;
+	uint32_t pend[32];
+} s_sub[MAXSUB];
+static bool s_is_sub;
+
+static int xwrite_full(int fd, const void *b, size_t n);
+static int xread_full(int fd, void *b, size_t n);
+static bool grow(unsigned char **b, size_t *cap, size_t need);
+
+static void s_pend_del(struct sub *s, uint32_t seq)
+{
+	for (int k = 0; k < s->npend; k++)
+		if (s->pend[k] == seq) {
+			s->pend[k] = s->pend[--s->npend];
+			return;
+		}
+}
+
+/* relay one reply of sub i to out; false when the sub is gone */
+static bool s_relay(int i, int out)
+{
+	static unsigned char *b;
+	static size_t cap;
+	struct sub *s = &s_sub[i];
+	struct rrsp r;
+
+	if (xread_full(s->from, &r, sizeof(r)) || r.magic != RPC_MAGIC || r.len > RPC_MAXDATA ||
+	    !grow(&b, &cap, r.len ? r.len : 1) || (r.len && xread_full(s->from, b, r.len)))
+		return false;
+	s_pend_del(s, r.seq);
+	if (xwrite_full(out, &r, sizeof(r)) || (r.len && xwrite_full(out, b, r.len)))
+		_exit(0);
+	return true;
+}
+
+/* sub i exited: relay what it still wrote, fail what it never answered */
+static void s_sub_gone(int i, int out, bool reply)
+{
+	struct sub *s = &s_sub[i];
+
+	kill(s->pid, SIGKILL);
+	while (waitpid(s->pid, NULL, 0) < 0 && errno == EINTR)
+		;
+	while (reply && s_relay(i, out))
+		;
+	for (int k = 0; reply && k < s->npend; k++) {
+		struct rrsp r = { .magic = RPC_MAGIC, .seq = s->pend[k], .err = ECHILD, .ret = -1 };
+
+		if (xwrite_full(out, &r, sizeof(r)))
+			_exit(0);
+	}
+	close(s->to);
+	close(s->from);
+	memset(s, 0, sizeof(*s));
+}
+
+/* relay replies of sub-processes until a request arrives on in */
+static void s_pump(int in, int out)
+{
+	for (;;) {
+		struct pollfd p[1 + MAXSUB];
+		int map[MAXSUB], n = 1;
+
+		p[0] = (struct pollfd){ .fd = in, .events = POLLIN };
+		for (int i = 0; i < MAXSUB; i++)
+			if (s_sub[i].pid > 0) {
+				map[n - 1] = i;
+				p[n++] = (struct pollfd){ .fd = s_sub[i].from, .events = POLLIN };
+			}
+		if (n == 1)
+			return;
+		if (poll(p, n, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		for (int k = 1; k < n; k++)
+			if (p[k].revents && !s_relay(map[k - 1], out))
+				s_sub_gone(map[k - 1], out, true);
+		if (p[0].revents)
+			return;
+	}
+}
+
+static int s_fork(int in, int out, bool inherit)
+{
+	int to[2], from[2], i;
+	pid_t pid;
+
+	if (s_is_sub) {
+		errno = EPERM;
+		return -1;
+	}
+	for (i = 0; i < MAXSUB && s_sub[i].pid > 0; i++)
+		;
+	if (i == MAXSUB) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (pipe2(to, O_CLOEXEC))
+		return -1;
+	if (pipe2(from, O_CLOEXEC)) {
+		close(to[0]);
+		close(to[1]);
+		return -1;
+	}
+	fflush(NULL);
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDWR);
+
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+		s_is_sub = true;
+		close(to[1]);
+		close(from[0]);
+		for (int k = 0; k < MAXSUB; k++)
+			if (s_sub[k].pid > 0) {
+				close(s_sub[k].to);
+				close(s_sub[k].from);
+			}
+		memset(s_sub, 0, sizeof(s_sub));
+		/* keep 0 and 1 taken, so no test file lands there */
+		dup2(nul, in);
+		dup2(nul, out);
+		close(nul);
+		if (!inherit)
+			for (int k = 0; k < 4096; k++)
+				if (s_open[k]) {
+					close(k);
+					s_open[k] = false;
+				}
+		serve(to[0], from[1], ".");
+	}
+	close(to[0]);
+	close(from[1]);
+	s_sub[i] = (struct sub){ .pid = pid, .to = to[1], .from = from[0] };
+	return i + 1;
+}
+
+static timer_t s_tmr[2];
+static pid_t s_tmr_pid[2];
+volatile sig_atomic_t g_intr_hits;
+
+static void intr_handler(int s)
+{
+	(void)s;
+	g_intr_hits++;
+}
+
+static void intr_set(int k, int ms)
+{
+	static const int sig[2] = { SIGUSR2, SIGUSR1 };
+	struct sigaction sa = { .sa_handler = intr_handler, .sa_flags = k ? SA_RESTART : 0 };
+	struct sigevent sev = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = sig[k] };
+	struct itimerspec its = { .it_value = { ms / 1000, (ms % 1000) * 1000000L } };
+
+	sigemptyset(&sa.sa_mask);
+	sigaction(sig[k], &sa, NULL);
+	if (s_tmr_pid[k] != getpid()) {	/* timers are not inherited by fork() */
+		if (timer_create(CLOCK_MONOTONIC, &sev, &s_tmr[k]))
+			return;
+		s_tmr_pid[k] = getpid();
+	}
+	timer_settime(s_tmr[k], 0, &its, NULL);
+}
+
+/*
+ * Interrupt the next blocking call of this process: after ms with a signal
+ * whose handler has no SA_RESTART (the call fails with EINTR), after
+ * restart_ms with one whose handler has SA_RESTART (Linux restarts F_SETLKW).
+ * 0 leaves that one out.
+ */
+void intr_arm(int ms, int restart_ms)
+{
+	if (ms > 0)
+		intr_set(0, ms);
+	if (restart_ms > 0)
+		intr_set(1, restart_ms);
+}
+
+void intr_disarm(void)
+{
+	struct itimerspec z = { { 0, 0 }, { 0, 0 } };
+	int e = errno;
+
+	for (int k = 0; k < 2; k++)
+		if (s_tmr_pid[k] == getpid())
+			timer_settime(s_tmr[k], 0, &z, NULL);
+	errno = e;
+}
+
 static void s_sigbus(int s)
 {
 	(void)s;
@@ -312,6 +517,7 @@ void serve(int in, int out, const char *root)
 		size_t olen = 0;
 		int e = 0;
 
+		s_pump(in, out);
 		if (xread_full(in, &q, sizeof(q)))
 			_exit(0);
 		if (q.magic != RPC_MAGIC || q.len > RPC_MAXDATA) {
@@ -349,6 +555,9 @@ void serve(int in, int out, const char *root)
 			break;
 		}
 		case ROP_RESET:
+			for (int i = 0; i < MAXSUB; i++)
+				if (s_sub[i].pid > 0)
+					s_sub_gone(i, out, false);
 			for (int i = 0; i < 4096; i++)
 				if (s_open[i]) {
 					close(i);
@@ -465,7 +674,7 @@ void serve(int in, int out, const char *root)
 		}
 		case ROP_LOCK: {
 			struct flock fl = {
-				.l_type = q.a[2], .l_whence = SEEK_SET,
+				.l_type = q.a[2], .l_whence = q.a[5],
 				.l_start = q.a[3], .l_len = q.a[4],
 			};
 			int c = lkcmd(q.a[1]);
@@ -475,16 +684,59 @@ void serve(int in, int out, const char *root)
 				e = EINVAL;
 				break;
 			}
+			intr_arm(q.a[6], q.a[7]);
 			SV(fcntl(q.a[0], c, &fl));
+			intr_disarm();
 			r.v[0] = fl.l_type;
 			r.v[1] = fl.l_start;
 			r.v[2] = fl.l_len;
 			r.v[3] = fl.l_pid;
+			r.v[4] = fl.l_whence;
 			break;
 		}
 		case ROP_FLOCK:
+			intr_arm(q.a[2], 0);
 			SV(flock(q.a[0], q.a[1]));
+			intr_disarm();
 			break;
+		case ROP_DUP:
+			SV(dup(q.a[0]));
+			if (ret >= 0 && ret < 4096)
+				s_open[ret] = true;
+			break;
+		case ROP_FORK:
+			SV(s_fork(in, out, q.a[0]));
+			break;
+		case ROP_SUB: {
+			int64_t i = q.a[0] - 1;
+
+			if (i < 0 || i >= MAXSUB || s_sub[i].pid <= 0 || q.len < sizeof(struct rreq)) {
+				ret = -1;
+				e = ESRCH;
+				break;
+			}
+			if (s_sub[i].npend == (int)ARRAY_SIZE(s_sub[i].pend) ||
+			    xwrite_full(s_sub[i].to, ib, q.len)) {
+				ret = -1;
+				e = EPIPE;
+				break;
+			}
+			s_sub[i].pend[s_sub[i].npend++] = q.seq;
+			continue;	/* the sub answers, s_pump() relays */
+		}
+		case ROP_KILL: {
+			int64_t i = q.a[0] - 1;
+
+			if (i < 0 || i >= MAXSUB || s_sub[i].pid <= 0) {
+				ret = -1;
+				e = ESRCH;
+				break;
+			}
+			SV(kill(s_sub[i].pid, q.a[1]));
+			if (!ret && q.a[1] == SIGKILL)
+				s_sub_gone(i, out, true);
+			break;
+		}
 		case ROP_MMAP: {
 			void *p;
 			int i;
@@ -714,6 +966,14 @@ static int g_pin = -1, g_pout = -1;
 static uint32_t g_ctr;
 static unsigned char *g_junk;
 static size_t g_junkcap;
+static int g_sub;		/* r_on(): requests go to this sub-process of the peer, 0 the peer */
+
+/* replies that arrived while waiting for another one (sub-processes answer out of order) */
+static struct stashed {
+	bool used;
+	struct rrsp r;
+	unsigned char *d;
+} g_stash[32];
 
 static uint32_t next_seq(void)
 {
@@ -783,6 +1043,8 @@ int peer_connect(const char *spec, const char *rbin)
 
 static long rsend(struct rreq *q, const void *in, size_t inlen)
 {
+	struct rreq o;
+
 	if (!g_have_peer || g_peer_dead) {
 		errno = ENOTCONN;
 		return -1;
@@ -790,53 +1052,138 @@ static long rsend(struct rreq *q, const void *in, size_t inlen)
 	q->magic = RPC_MAGIC;
 	q->seq = next_seq();
 	q->len = inlen;
-	if (xwrite_full(g_pout, q, sizeof(*q)) || (inlen && xwrite_full(g_pout, in, inlen))) {
-		g_peer_dead = true;
-		errno = EPIPE;
-		return -1;
+	if (g_sub) {	/* wrapped: the peer forwards q to the sub, which answers with q's seq */
+		memset(&o, 0, sizeof(o));
+		o.magic = RPC_MAGIC;
+		o.op = ROP_SUB;
+		o.seq = q->seq;
+		o.len = sizeof(*q) + inlen;
+		o.a[0] = g_sub;
+		if (xwrite_full(g_pout, &o, sizeof(o)))
+			goto dead;
 	}
+	if (xwrite_full(g_pout, q, sizeof(*q)) || (inlen && xwrite_full(g_pout, in, inlen)))
+		goto dead;
 	return q->seq;
+dead:
+	g_peer_dead = true;
+	errno = EPIPE;
+	return -1;
+}
+
+static bool mine(uint32_t seq)
+{
+	return seq >> 16 == ((uint32_t)getpid() & 0xffff);
+}
+
+static struct stashed *stash_find(uint32_t seq)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(g_stash); i++)
+		if (g_stash[i].used && g_stash[i].r.seq == seq)
+			return &g_stash[i];
+	return NULL;
+}
+
+/*
+ * Read one reply.  The one for want is copied to out and r (returns 1); a
+ * reply to another request of this process is stashed for its own wait, a
+ * stale one from a killed test dropped (returns 0); -1: connection lost.
+ */
+static int rrecv(long want, void *out, size_t outmax, struct rrsp *r)
+{
+	struct rrsp h;
+	size_t take;
+
+	if (xread_full(g_pin, &h, sizeof(h)) || h.magic != RPC_MAGIC || h.len > RPC_MAXDATA) {
+		fprintf(stderr, "fuse_posix: peer connection lost\n");
+		goto lost;
+	}
+	if (h.seq == (uint32_t)want) {
+		take = h.len < outmax ? h.len : outmax;
+		if (take && xread_full(g_pin, out, take))
+			goto lost;
+		if (h.len > take && (!grow(&g_junk, &g_junkcap, h.len - take) ||
+				     xread_full(g_pin, g_junk, h.len - take)))
+			goto lost;
+		*r = h;
+		return 1;
+	}
+	if (mine(h.seq)) {
+		unsigned i;
+
+		for (i = 0; i < ARRAY_SIZE(g_stash) && g_stash[i].used; i++)
+			;
+		if (i < ARRAY_SIZE(g_stash)) {
+			g_stash[i].d = h.len ? malloc(h.len) : NULL;
+			if (h.len && (!g_stash[i].d || xread_full(g_pin, g_stash[i].d, h.len)))
+				goto lost;
+			g_stash[i].r = h;
+			g_stash[i].used = true;
+			return 0;
+		}
+	}
+	if (h.len && (!grow(&g_junk, &g_junkcap, h.len) || xread_full(g_pin, g_junk, h.len)))
+		goto lost;
+	return 0;
+lost:
+	g_peer_dead = true;
+	errno = EPIPE;
+	return -1;
 }
 
 static int64_t rwait(long seq, void *out, size_t outmax, struct rrsp *r)
 {
+	struct stashed *s;
+
 	if (seq < 0)
 		return -1;
 	for (;;) {
 		struct pollfd pfd = { .fd = g_pin, .events = POLLIN };
-		size_t take, rest;
-		int pr = poll(&pfd, 1, g_timeout * 1000);
+		int k;
 
-		if (pr <= 0) {
+		s = stash_find(seq);
+		if (s) {
+			*r = s->r;
+			if (r->len && out)
+				memcpy(out, s->d, r->len < outmax ? r->len : outmax);
+			free(s->d);
+			memset(s, 0, sizeof(*s));
+			break;
+		}
+		if (poll(&pfd, 1, g_timeout * 1000) <= 0) {
 			fprintf(stderr, "fuse_posix: peer timed out\n");
 			g_peer_dead = true;
 			errno = ETIMEDOUT;
 			return -1;
 		}
-		if (xread_full(g_pin, r, sizeof(*r)) || r->magic != RPC_MAGIC || r->len > RPC_MAXDATA) {
-			fprintf(stderr, "fuse_posix: peer connection lost\n");
-			g_peer_dead = true;
-			errno = EPIPE;
+		k = rrecv(seq, out, outmax, r);
+		if (k < 0)
 			return -1;
-		}
-		take = r->seq == (uint32_t)seq ? (r->len < outmax ? r->len : outmax) : 0;
-		if (take && xread_full(g_pin, out, take))
-			goto lost;
-		rest = r->len - take;
-		if (rest) {
-			if (!grow(&g_junk, &g_junkcap, rest) || xread_full(g_pin, g_junk, rest))
-				goto lost;
-		}
-		if (r->seq != (uint32_t)seq)
-			continue;	/* stale answer from a killed test */
-		if (r->ret < 0)
-			errno = r->err;
-		return r->ret;
+		if (k)
+			break;
 	}
-lost:
-	g_peer_dead = true;
-	errno = EPIPE;
-	return -1;
+	if (r->ret < 0)
+		errno = r->err;
+	return r->ret;
+}
+
+/* the reply to seq is there: r_wait() returns without blocking */
+bool r_done(long seq)
+{
+	struct rrsp r;
+
+	if (seq < 0 || g_peer_dead)
+		return true;
+	while (!stash_find(seq)) {
+		struct pollfd pfd = { .fd = g_pin, .events = POLLIN };
+
+		if (poll(&pfd, 1, 0) <= 0)
+			return false;
+		/* stash it, also when it is seq itself */
+		if (rrecv(-2, NULL, 0, &r) < 0)
+			return true;
+	}
+	return true;
 }
 
 static int64_t rcall(struct rreq *q, const void *in, size_t inlen, void *out,
@@ -1087,7 +1434,9 @@ int r_readdir(const char *p, struct rdent **out)
 	return n;
 }
 
-long r_lock_send(int fd, int cmd, short type, off_t start, off_t len)
+/* intr_ms, restart_ms > 0: the peer interrupts the call, see intr_arm() */
+long r_lockx_send(int fd, int cmd, short type, int whence, off_t start, off_t len, int intr_ms,
+		  int restart_ms)
 {
 	RQ(ROP_LOCK);
 	(void)r;
@@ -1096,13 +1445,21 @@ long r_lock_send(int fd, int cmd, short type, off_t start, off_t len)
 	q.a[2] = type;
 	q.a[3] = start;
 	q.a[4] = len;
+	q.a[5] = whence;
+	q.a[6] = intr_ms;
+	q.a[7] = restart_ms;
 	return rsend(&q, NULL, 0);
 }
 
-int r_lock(int fd, int cmd, short type, off_t start, off_t len, struct flock *out)
+long r_lock_send(int fd, int cmd, short type, off_t start, off_t len)
+{
+	return r_lockx_send(fd, cmd, type, SEEK_SET, start, len, 0, 0);
+}
+
+long r_lock_wait(long seq, struct flock *out)
 {
 	int64_t v[16];
-	long ret = r_wait(r_lock_send(fd, cmd, type, start, len), v);
+	long ret = r_wait(seq, v);
 
 	if (out && ret == 0) {
 		memset(out, 0, sizeof(*out));
@@ -1110,16 +1467,120 @@ int r_lock(int fd, int cmd, short type, off_t start, off_t len, struct flock *ou
 		out->l_start = v[1];
 		out->l_len = v[2];
 		out->l_pid = v[3];
+		out->l_whence = v[4];
 	}
 	return ret;
 }
 
-int r_flock(int fd, int op)
+int r_lockx(int fd, int cmd, short type, int whence, off_t start, off_t len, int intr_ms,
+	    struct flock *out)
+{
+	return r_lock_wait(r_lockx_send(fd, cmd, type, whence, start, len, intr_ms, 0), out);
+}
+
+int r_lock(int fd, int cmd, short type, off_t start, off_t len, struct flock *out)
+{
+	return r_lock_wait(r_lock_send(fd, cmd, type, start, len), out);
+}
+
+long r_flock_send(int fd, int op, int intr_ms)
 {
 	RQ(ROP_FLOCK);
+	(void)r;
 	q.a[0] = fd;
 	q.a[1] = op;
+	q.a[2] = intr_ms;
+	return rsend(&q, NULL, 0);
+}
+
+int r_flock(int fd, int op)
+{
+	return r_wait(r_flock_send(fd, op, 0), NULL);
+}
+
+int r_dup(int fd)
+{
+	RQ(ROP_DUP);
+	q.a[0] = fd;
 	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+int r_getpid(void)
+{
+	char h[256];
+	RQ(ROP_HELLO);
+
+	if (rcall(&q, NULL, 0, h, sizeof(h), &r) < 0)
+		return -1;
+	return r.v[0];
+}
+
+/* select where the r_* calls go: a sub-process from r_fork(), or 0 the peer itself */
+int r_on(int sub)
+{
+	int old = g_sub;
+
+	g_sub = sub;
+	return old;
+}
+
+/*
+ * A new process on the peer's node, a child of the peer: inherit keeps the
+ * peer's descriptors (as fork() does), otherwise they are closed at once.
+ * Returns its id for r_on() and r_kill().
+ */
+int r_fork(bool inherit)
+{
+	int old = r_on(0), ret;
+	RQ(ROP_FORK);
+
+	q.a[0] = inherit;
+	ret = rcall(&q, NULL, 0, NULL, 0, &r);
+	r_on(old);
+	return ret;
+}
+
+/* SIGKILL also waits for it; its unanswered requests then fail with ECHILD */
+int r_kill(int sub, int sig)
+{
+	int old = r_on(0), ret;
+	RQ(ROP_KILL);
+
+	q.a[0] = sub;
+	q.a[1] = sig;
+	ret = rcall(&q, NULL, 0, NULL, 0, &r);
+	r_on(old);
+	return ret;
+}
+
+/*
+ * Process B of the single-node lock tests: a second process on this node,
+ * served like the peer.  The r_* calls of this test process go to it from
+ * now on, relative to the current directory.
+ */
+int lpeer_start(void)
+{
+	int sv[2];
+	pid_t pid;
+
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv))
+		return -1;
+	fflush(NULL);
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+		close(sv[0]);
+		serve(sv[1], sv[1], ".");
+	}
+	close(sv[1]);
+	g_pin = g_pout = sv[0];
+	g_have_peer = true;
+	g_peer_dead = false;
+	g_sub = 0;
+	snprintf(g_rdir, sizeof(g_rdir), ".");
+	return pid;
 }
 
 int r_mmap(int fd, size_t len, int rw, off_t off)

@@ -16,11 +16,14 @@ extern const struct test local_tests[], remote_tests[], mmap_tests[], remote_mma
 extern const struct test io_tests[], remote_io_tests[];
 extern const int n_local_tests, n_remote_tests, n_mmap_tests, n_remote_mmap_tests;
 extern const int n_io_tests, n_remote_io_tests;
+extern const struct test lock_tests[], remote_lock_tests[];
+extern const int n_lock_tests, n_remote_lock_tests;
 
 /* run order: two-node tests first */
 static const struct { const struct test *t; const int *n; } g_sets[] = {
-	{ remote_tests, &n_remote_tests }, { remote_mmap_tests, &n_remote_mmap_tests },
-	{ remote_io_tests, &n_remote_io_tests }, { local_tests, &n_local_tests },
+	{ remote_tests, &n_remote_tests }, { remote_lock_tests, &n_remote_lock_tests },
+	{ remote_mmap_tests, &n_remote_mmap_tests }, { remote_io_tests, &n_remote_io_tests },
+	{ local_tests, &n_local_tests }, { lock_tests, &n_lock_tests },
 	{ mmap_tests, &n_mmap_tests }, { io_tests, &n_io_tests },
 };
 

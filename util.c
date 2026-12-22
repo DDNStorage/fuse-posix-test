@@ -282,6 +282,17 @@ int lk(int fd, int cmd, short type, off_t start, off_t len)
 	return fcntl(fd, cmd, &fl);
 }
 
+/* an OFD-owned lock (l_pid must be 0) */
+int ofd(int fd, int cmd, short type, off_t start, off_t len)
+{
+	struct flock fl = {
+		.l_type = type, .l_whence = SEEK_SET,
+		.l_start = start, .l_len = len,
+	};
+
+	return fcntl(fd, cmd, &fl);
+}
+
 int lk_get(int fd, short type, off_t start, off_t len, struct flock *out)
 {
 	memset(out, 0, sizeof(*out));
@@ -392,7 +403,7 @@ long write_loop(int fd, off_t off, size_t len, long count, int byte)
 	return count;
 }
 
-/* lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock */
+/* lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock, 2 OFD */
 long counter_loop(const char *path, long count, int kind)
 {
 	int fd = open(path, O_RDWR);
@@ -404,7 +415,8 @@ long counter_loop(const char *path, long count, int kind)
 		char b[24] = { 0 };
 		long v;
 
-		if (kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) : flock(fd, LOCK_EX))
+		if (kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) :
+		    kind == 1 ? flock(fd, LOCK_EX) : ofd(fd, F_OFD_SETLKW, F_WRLCK, 0, 0))
 			goto err;
 		if (pread(fd, b, 16, 0) < 0)
 			goto err;
@@ -412,7 +424,8 @@ long counter_loop(const char *path, long count, int kind)
 		snprintf(b, sizeof(b), "%-16ld", v + 1);
 		if (pwrite(fd, b, 16, 0) != 16)
 			goto err;
-		if (kind == 0 ? lk(fd, F_SETLK, F_UNLCK, 0, 0) : flock(fd, LOCK_UN))
+		if (kind == 0 ? lk(fd, F_SETLK, F_UNLCK, 0, 0) :
+		    kind == 1 ? flock(fd, LOCK_UN) : ofd(fd, F_OFD_SETLK, F_UNLCK, 0, 0))
 			goto err;
 	}
 	close(fd);
