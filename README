@@ -37,7 +37,11 @@ during which it hung fails; after the third restart the remaining remote
 tests are skipped.
 
 Test groups, run in this order:
-    remote.*       two nodes: data, size, names, attributes, fsx
+    remote.*       two nodes: data, size, names, attributes, fsx; both
+                   nodes extending the file at once without O_APPEND;
+                   record locks on neighbouring records of one page;
+                   SEEK_DATA and SEEK_HOLE after the other node's writes
+                   and truncate
     remote.lock_*, remote.flock*
                    two nodes: fcntl, OFD and flock() locks (see Locks)
     remote.mmap_*  two nodes: mappings against the other node's writes,

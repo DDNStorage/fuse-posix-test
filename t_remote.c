@@ -1233,6 +1233,254 @@ static int t_remote_fsx(void)
 	return fsx_run(true);
 }
 
+/* ------------------------------------------------------------ coverage: extend, records, holes */
+
+#define EX_N 300
+#define EX_L 1000
+
+/*
+ * Both nodes write past the end of file at once, without O_APPEND: node A
+ * the even records, node B the odd ones, each record beyond the other
+ * node's last one.  The size must end at the last byte written by either,
+ * and no record may be lost to the other node's idea of the size.
+ */
+static int t_remote_extend_concurrent(void)
+{
+	long seq, n[2], behind[2];
+	int64_t v[16];
+	off_t want;
+	char *b, *w;
+	int lf, rf;
+
+	close(TRY(open("f", O_CREAT | O_WRONLY | O_TRUNC, 0644)));
+	lf = TRY(open("f", O_RDWR));
+	rf = TRY(r_open("f", O_RDWR, 0));
+	seq = r_extend_loop_send(rf, EX_L, 1, EX_N, 'B');
+	CHECK(seq >= 0, "send: %s", en(errno));
+	n[0] = extend_run(lf, EX_L, 0, EX_N, 'A', r_running, &seq, &behind[0]);
+	n[1] = r_wait(seq, v);
+	behind[1] = v[0];
+	CHECK(n[0] >= EX_N, "node A write loop: %s", loop_err(n[0]));
+	CHECK(n[1] == EX_N, "node B write loop: %s", loop_err(n[1]));
+	want = (2 * n[0] - 1) * (off_t)EX_L;
+	if (2 * n[1] * (off_t)EX_L > want)
+		want = 2 * n[1] * (off_t)EX_L;
+	b = amalloc(want + EX_L);
+	w = malloc(EX_L);
+	for (int node = 0; node < 2; node++) {
+		struct stat st;
+		ssize_t k;
+
+		TRY(node ? r_fstat(rf, &st) : fstat(lf, &st));
+		CHECK(st.st_size == want, "node %c sees size %lld after both nodes wrote past the end of file, want %lld (the last byte written): a write's new size was undone by the other node's",
+		      "AB"[node], (long long)st.st_size, (long long)want);
+		k = node ? r_pread_full(rf, b, want + EX_L, 0) : pread_full(lf, b, want + EX_L, 0);
+		CHECK(k == want, "node %c reads %zd bytes, want %lld", "AB"[node], k, (long long)want);
+		for (off_t s = 0; s < want / EX_L; s++) {
+			int who = s & 1;
+			long rec = s / 2;
+			const char *p = b + s * EX_L;
+
+			if (rec < n[who]) {
+				ext_record(w, EX_L, "AB"[who], rec);
+				CHECK(!memcmp(p, w, EX_L), "node %c: record %ld of node %c at %lld does not hold what node %c wrote (\"%.12s\"): a write past the end of file was lost",
+				      "AB"[node], rec, "AB"[who], (long long)(s * EX_L), "AB"[who], p);
+			} else {
+				CHECK(first_not(p, 0, EX_L) < 0, "node %c: bytes at %lld, which nobody wrote, are not zero",
+				      "AB"[node], (long long)(s * EX_L));
+			}
+		}
+	}
+	if (!behind[0] || !behind[1])
+		SOFT("node %c never found the file already past its next record: the nodes did not write past each other's end of file, so the race was not tested",
+		     behind[0] ? 'B' : 'A');
+	addmsg("node A %ld, node B %ld records of %d bytes, size %lld; overtaken: node A %ld, node B %ld times", n[0],
+	       n[1], EX_L, (long long)want, behind[0], behind[1]);
+	DONE();
+}
+
+#define RC_N 400
+#define RC_L 100
+
+/*
+ * Neighbouring records in one page: each node locks only its own record and
+ * keeps a counter in it.  Only that node writes the record, so it must
+ * always find its own last value there: a node that writes back the whole
+ * page or block with a stale copy of the other's record fails.
+ */
+static int record_locks(int kind, const char *kn)
+{
+	char b[2 * RC_L];
+	long seq, n[2], bad[2], seen[2];
+	int64_t v[16];
+
+	rec_fill(b, RC_L, 'A', 0);
+	rec_fill(b + RC_L, RC_L, 'B', 0);
+	TRY(mkfile("r", b, sizeof(b)));
+	seq = r_record_loop_send("r", RC_L, 0, RC_L, RC_N, kind, 'B');
+	CHECK(seq >= 0, "send: %s", en(errno));
+	n[0] = record_run("r", 0, RC_L, RC_L, RC_N, kind, 'A', r_running, &seq, &bad[0], &seen[0]);
+	n[1] = r_wait(seq, v);
+	bad[1] = v[0];
+	seen[1] = v[1];
+	if (kind && (n[0] == -EINVAL || n[1] == -EINVAL)) {
+		addmsg("%s locks not supported; ", kn);
+		return R_SKIP;
+	}
+	CHECK(n[0] >= RC_N, "node A %s record loop: %s", kn, loop_err(n[0]));
+	CHECK(n[1] == RC_N, "node B %s record loop: %s", kn, loop_err(n[1]));
+	for (int i = 0; i < 2; i++)
+		CHECK(bad[i] < 0, "%s locks: in round %ld node %c's record [%d,%d), which only node %c writes under its lock, did not hold node %c's last value: the other node's write of the neighbouring record in the same page brought back stale data",
+		      kn, bad[i], "AB"[i], i * RC_L, (i + 1) * RC_L, "AB"[i], "AB"[i]);
+	for (int node = 0; node < 2; node++) {
+		int f = node ? r_open("r", O_RDONLY, 0) : open("r", O_RDONLY);
+		ssize_t k;
+
+		CHECK(f >= 0, "node %c open: %s", "AB"[node], en(errno));
+		k = node ? r_pread_full(f, b, sizeof(b), 0) : pread_full(f, b, sizeof(b), 0);
+		node ? r_close(f) : close(f);
+		CHECK(k == (ssize_t)sizeof(b), "node %c reads %zd bytes", "AB"[node], k);
+		for (int i = 0; i < 2; i++)
+			CHECK(!record_check(b + i * RC_L, RC_L, "AB"[i], n[i]),
+			      "%s locks: after both loops node %c reads \"%.12s\" in node %c's record, want %ld", kn,
+			      "AB"[node], b + i * RC_L, "AB"[i], n[i]);
+	}
+	if (!seen[0] || !seen[1])
+		SOFT("%s locks: node %c never saw the other node's record change between its rounds: the nodes' rounds did not overlap; ",
+		     kn, seen[0] ? 'B' : 'A');
+	addmsg("%s: node A %ld, node B %ld rounds, each saw the other's record change %ld and %ld times; ", kn, n[0],
+	       n[1], seen[0], seen[1]);
+	return R_PASS;
+}
+
+static int t_remote_record_locks(void)
+{
+	int r = record_locks(0, "process-owned");
+
+	if (r != R_PASS)
+		return r;
+	r = record_locks(1, "OFD");
+	if (r == R_FAIL)
+		return r;
+	DONE();
+}
+
+/* the extents node A wrote: a SEEK_HOLE result must not lie inside one */
+struct ext { off_t s, e; };
+
+static bool in_data(const struct ext *x, int n, off_t o)
+{
+	for (int i = 0; i < n; i++)
+		if (o >= x[i].s && o < x[i].e)
+			return true;
+	return false;
+}
+
+/* the first data byte at or after o, or -1 */
+static off_t next_data(const struct ext *x, int n, off_t o)
+{
+	off_t best = -1;
+
+	for (int i = 0; i < n; i++)
+		if (x[i].e > o && (best < 0 || (x[i].s > o ? x[i].s : o) < best))
+			best = x[i].s > o ? x[i].s : o;
+	return best;
+}
+
+/*
+ * Node "seeker" asks SEEK_DATA and SEEK_HOLE from o: data may be reported
+ * where there are zeros, a hole never where data is, and no data may be
+ * skipped.  At or past the size both fail with ENXIO.
+ */
+static int seek_check(bool remote, int fd, const struct ext *x, int n, off_t size, off_t o, const char *when)
+{
+	char nd = remote ? 'B' : 'A';
+	off_t want = next_data(x, n, o), d, h;
+
+	errno = 0;
+	d = remote ? r_lseek(fd, o, SEEK_DATA) : lseek(fd, o, SEEK_DATA);
+	if (o >= size || want < 0) {
+		if (o >= size)
+			CHECK(d == -1 && errno == ENXIO, "%s: node %c's lseek(%lld, SEEK_DATA) at or past the size %lld returned %lld (%s), want ENXIO",
+			      when, nd, (long long)o, (long long)size, (long long)d, en(errno));
+		else
+			CHECK((d == -1 && errno == ENXIO) || (d >= o && d < size), "%s: node %c's lseek(%lld, SEEK_DATA) with only zeros up to the size %lld returned %lld (%s), want ENXIO or an offset of those zeros",
+			      when, nd, (long long)o, (long long)size, (long long)d, en(errno));
+	} else {
+		CHECK(d >= o && d <= want, "%s: node %c's lseek(%lld, SEEK_DATA) returned %lld (%s): node A's data at %lld comes first",
+		      when, nd, (long long)o, (long long)d, d < 0 ? en(errno) : "skips it", (long long)want);
+	}
+	errno = 0;
+	h = remote ? r_lseek(fd, o, SEEK_HOLE) : lseek(fd, o, SEEK_HOLE);
+	if (o >= size)
+		CHECK(h == -1 && errno == ENXIO, "%s: node %c's lseek(%lld, SEEK_HOLE) at or past the size %lld returned %lld (%s), want ENXIO",
+		      when, nd, (long long)o, (long long)size, (long long)h, en(errno));
+	else
+		CHECK(h >= o && h <= size && !in_data(x, n, h), "%s: node %c's lseek(%lld, SEEK_HOLE) returned %lld (%s): %s",
+		      when, nd, (long long)o, (long long)h, h < 0 ? en(errno) : "",
+		      h < 0 ? "want an offset" : h > size ? "past the size" : "that byte holds data node A wrote");
+	return R_PASS;
+}
+
+#define SK_C (64 << 10)
+#define SK_H (1 << 20)
+#define SK_SIZE (2 << 20)
+
+static int seek_all(bool remote, int fd, const struct ext *x, int n, off_t size, const char *when)
+{
+	const off_t at[] = { 0, SK_C - 1, SK_C, SK_C + 1, 512 << 10, SK_H - 1, SK_H, SK_H + SK_C, 1536 << 10,
+			     size - 1, size };
+
+	for (unsigned i = 0; i < ARRAY_SIZE(at); i++)
+		if (seek_check(remote, fd, x, n, size, at[i], when) != R_PASS)
+			return R_FAIL;
+	return R_PASS;
+}
+
+static int t_remote_seek_data(void)
+{
+	struct ext x[4] = { { 0, SK_C }, { SK_H, SK_H + SK_C } };
+	char *b = malloc(SK_C), *z = calloc(1, SK_C);
+	int fd, rf, n = 2;
+
+	memset(b, 'd', SK_C);
+	fd = TRY(open("f", O_RDWR | O_CREAT | O_TRUNC, 0644));
+	TRY(pwrite(fd, b, SK_C, 0));
+	TRY(pwrite(fd, b, SK_C, SK_H));
+	TRY(ftruncate(fd, SK_SIZE));
+	if (lseek(fd, 0, SEEK_DATA) < 0 && errno == EINVAL)
+		SKIP("SEEK_DATA not supported on node A");
+	rf = TRY(r_open("f", O_RDWR, 0));
+	if (r_lseek(rf, 0, SEEK_DATA) < 0 && errno == EINVAL)
+		SKIP("SEEK_DATA not supported on node B");
+	if (seek_all(true, rf, x, n, SK_SIZE, "after node A wrote [0,64K) and [1M,+64K) of a 2M file") != R_PASS)
+		return R_FAIL;
+
+	/* node B asked already: node A's new data in the first hole must show */
+	TRY(pwrite(fd, b, 4096, 512 << 10));
+	x[n++] = (struct ext){ 512 << 10, (512 << 10) + 4096 };
+	if (seek_all(true, rf, x, n, SK_SIZE, "after node A wrote [512K,+4K) into the hole node B had seen") != R_PASS)
+		return R_FAIL;
+
+	/* a truncate down and up on node A makes [1M,2M) zeros again */
+	TRY(ftruncate(fd, SK_H));
+	TRY(ftruncate(fd, SK_SIZE));
+	n = 2;
+	x[1] = x[2];
+	CHECK(r_pread_full(rf, b, SK_C, SK_H) == SK_C && !memcmp(b, z, SK_C),
+	      "after node A truncated the file to 1M and back to 2M, node B reads data at [1M,+64K), want zeros");
+	if (seek_all(true, rf, x, n, SK_SIZE, "after node A truncated to 1M and back to 2M") != R_PASS)
+		return R_FAIL;
+
+	/* the other way round: node B writes, node A seeks */
+	memset(b, 'e', 4096);
+	CHECK(r_pwrite(rf, b, 4096, 1536 << 10) == 4096, "node B pwrite: %s", en(errno));
+	x[n++] = (struct ext){ 1536 << 10, (1536 << 10) + 4096 };
+	if (seek_all(false, fd, x, n, SK_SIZE, "after node B wrote [1536K,+4K)") != R_PASS)
+		return R_FAIL;
+	return R_PASS;
+}
+
 /* ------------------------------------------------------------ table */
 
 #define F(x) "functions/" x ".html"
@@ -1307,6 +1555,12 @@ const struct test remote_tests[] = {
 	  "O_DIRECT on one node and buffered I/O on the other see each other's data." },
 	{ "remote.fsx", t_remote_fsx, T_REMOTE, "XSH read(), write(), ftruncate(), mmap(), msync()", F("write"),
 	  "Random operations, each on a random node, always match one model of the file." },
+	{ "remote.extend_concurrent", t_remote_extend_concurrent, T_REMOTE, "XSH write() DESCRIPTION", F("write"),
+	  "Both nodes write past the end of file at once without O_APPEND: the size ends at the last byte either wrote and no record is lost." },
+	{ "remote.record_locks", t_remote_record_locks, T_REMOTE, "XSH fcntl() F_SETLKW, write()", F("fcntl"),
+	  "Each node locks and rewrites only its own record of one page; neither ever finds a stale copy of its record (process-owned and OFD locks)." },
+	{ "remote.seek_data", t_remote_seek_data, T_REMOTE, "XSH lseek() SEEK_DATA, SEEK_HOLE [ENXIO]", F("lseek"),
+	  "SEEK_DATA never skips and SEEK_HOLE never lands in data the other node wrote, also after more writes and a truncate; at the size both fail with ENXIO." },
 };
 
 const int n_remote_tests = ARRAY_SIZE(remote_tests);

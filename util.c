@@ -601,6 +601,124 @@ err:
 	return i;
 }
 
+/* record k of a writer: tag, k and the record's offset, repeated */
+void ext_record(char *b, int reclen, int tag, long k)
+{
+	char h[48];
+	int l = snprintf(h, sizeof(h), "%c%ld:", tag, k);
+
+	for (int i = 0; i < reclen; i++)
+		b[i] = h[i % l];
+}
+
+#define EXT_LEAD 2
+
+long extend_run(int fd, int reclen, int parity, long count, int tag, more_fn more, void *arg, long *behind)
+{
+	char *b = malloc(reclen);
+	bool pace = true;
+	struct stat st;
+	long k;
+
+	*behind = 0;
+	if (!b)
+		return -ENOMEM;
+	for (k = 0; k < count || (more && more(arg)); k++) {
+		off_t off = (2 * k + parity) * (off_t)reclen;
+		/* at most EXT_LEAD records ahead: the other node's record k - EXT_LEAD must be there */
+		off_t lag = (2 * (k - EXT_LEAD) + !parity) * (off_t)reclen;
+		double until = now_s() + 2;
+		char c = 0;
+
+		while (pace && k >= EXT_LEAD && (pread(fd, &c, 1, lag) != 1 || !c) &&
+		       !(k >= count && more && !more(arg)))
+			if (now_s() > until)
+				pace = false;	/* not seen in 2 s: the checks afterwards tell why */
+			else
+				usleep(50);
+		usleep(rnd() % 200);	/* so that either node may get ahead */
+		ext_record(b, reclen, tag, k);
+		if (!fstat(fd, &st) && st.st_size > off)
+			(*behind)++;	/* the other node wrote past this record already */
+		if (pwrite(fd, b, reclen, off) != reclen) {
+			k = errno ? -errno : -EIO;
+			break;
+		}
+	}
+	free(b);
+	return k;
+}
+
+/* the record at off holds value v: v in decimal, then the writer's tag */
+void rec_fill(char *b, int reclen, int tag, long v)
+{
+	int l = snprintf(b, reclen, "%ld|", v);
+
+	memset(b + l, tag, reclen - l);
+}
+
+long record_run(const char *path, off_t off, off_t other, int reclen, long count, int kind, int tag, more_fn more,
+		void *arg, long *bad, long *seen)
+{
+	int fd = open(path, O_RDWR);
+	char *b = malloc(reclen), *w = malloc(reclen), *o = calloc(2, reclen);
+	long i;
+
+	*bad = -1;
+	*seen = 0;
+	if (fd < 0 || !b || !w) {
+		i = -errno;
+		goto out;
+	}
+	for (i = 0; i < count || (more && more(arg)); i++) {
+		intr_arm(SAFE_MS, 0);
+		if (kind ? ofd(fd, F_OFD_SETLKW, F_WRLCK, off, reclen) : lk(fd, F_SETLKW, F_WRLCK, off, reclen)) {
+			intr_disarm();
+			goto err;
+		}
+		intr_disarm();
+		if (pread_full(fd, b, reclen, off) != reclen)
+			goto err;
+		rec_fill(w, reclen, tag, i);
+		if (*bad < 0 && memcmp(b, w, reclen))
+			*bad = i;	/* only this writer writes the record: it must hold its last value */
+		rec_fill(w, reclen, tag, i + 1);
+		usleep(100);
+		if (pwrite(fd, w, reclen, off) != reclen)
+			goto err;
+		if (kind ? ofd(fd, F_OFD_SETLK, F_UNLCK, off, reclen) : lk(fd, F_SETLK, F_UNLCK, off, reclen))
+			goto err;
+		/* the neighbour's record changed since the last round: the other node ran meanwhile */
+		if (other >= 0 && pread_full(fd, o + reclen, reclen, other) == reclen) {
+			if (i && memcmp(o, o + reclen, reclen))
+				(*seen)++;
+			memcpy(o, o + reclen, reclen);
+		}
+	}
+	goto out;
+err:
+	i = errno ? -errno : -EIO;
+out:
+	if (fd >= 0)
+		close(fd);
+	free(b);
+	free(w);
+	free(o);
+	return i;
+}
+
+/* the record at off of path as rec_fill(tag, v) wrote it: 0, else -1 */
+int record_check(const char *rec, int reclen, int tag, long v)
+{
+	char *w = malloc(reclen);
+	int r;
+
+	rec_fill(w, reclen, tag, v);
+	r = memcmp(rec, w, reclen) ? -1 : 0;
+	free(w);
+	return r;
+}
+
 long open_loop(const char *path, long ms, long expect_len,
 	       long *enoent, long *other, long *bad)
 {

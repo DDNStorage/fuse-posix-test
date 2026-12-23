@@ -15,7 +15,7 @@
 
 #define RPC_MAGIC 0x46505031u
 #define RPC_NOTE 0x4650504eu	/* a note about a request (v[0]: NOTE_*) before its reply */
-#define RPC_VERSION 7		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 8		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -26,11 +26,13 @@ enum {
 	ROP_READDIR, ROP_LOCK, ROP_FLOCK, ROP_MMAP, ROP_MREAD, ROP_MWRITE,
 	ROP_MSYNC, ROP_MUNMAP, ROP_SETXATTR, ROP_GETXATTR, ROP_REMOVEXATTR,
 	ROP_IORW, ROP_COPY_RANGE, ROP_FALLOCATE, ROP_STATX, ROP_EXEC, ROP_MLOCK,
-	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL,
+	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL, ROP_LSEEK,
 	/* from here on the ops return -errno */
 	ROP_APPEND_LOOP, ROP_BLOCK_LOOP, ROP_WRITE_LOOP, ROP_COUNTER_LOOP,
 	ROP_OPEN_LOOP, ROP_RENAME_LOOP, ROP_READ_TORN, ROP_RACE_LOOP,
+	ROP_EXTEND_LOOP, ROP_RECORD_LOOP,
 };
+
 
 struct rreq {
 	uint32_t magic, op, seq, len;	/* len: payload bytes that follow */
@@ -746,6 +748,9 @@ void serve(int in, int out, const char *root)
 			intr_disarm();
 			asleep_stop(&aw);
 			break;
+		case ROP_LSEEK:
+			SV(lseek(q.a[0], q.a[1], q.a[2]));
+			break;
 		case ROP_DUP:
 			SV(dup(q.a[0]));
 			if (ret >= 0 && ret < 4096)
@@ -942,6 +947,21 @@ void serve(int in, int out, const char *root)
 			s_note(NOTE_RUNNING);
 			ret = race_loop(q.a[0], q.a[1], q.p1, q.p2, q.a[2], q.a[3], q.a[4], q.a[5]);
 			break;
+		case ROP_EXTEND_LOOP: {
+			long behind;
+
+			ret = extend_run(q.a[0], q.a[1], q.a[2], q.a[3], q.a[4], NULL, NULL, &behind);
+			r.v[0] = behind;
+			break;
+		}
+		case ROP_RECORD_LOOP: {
+			long bad, seen;
+
+			ret = record_run(q.p1, q.a[0], q.a[5], q.a[1], q.a[2], q.a[3], q.a[4], NULL, NULL, &bad, &seen);
+			r.v[0] = bad;
+			r.v[1] = seen;
+			break;
+		}
 		default:
 			ret = -1;
 			e = ENOSYS;
@@ -1871,6 +1891,30 @@ int r_mkfile(const char *p, const void *b, size_t n)
 		return -1;
 	}
 	return r_close(fd);
+}
+
+off_t r_lseek(int fd, off_t off, int whence)
+{
+	RQ(ROP_LSEEK);
+	q.a[0] = fd; q.a[1] = off; q.a[2] = whence;	/* SEEK_* are the same on every Linux */
+	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+long r_extend_loop_send(int fd, int reclen, int parity, long count, int tag)
+{
+	RQ(ROP_EXTEND_LOOP);
+	(void)r;
+	q.a[0] = fd; q.a[1] = reclen; q.a[2] = parity; q.a[3] = count; q.a[4] = tag;
+	return rsend(&q, NULL, 0);
+}
+
+long r_record_loop_send(const char *p, off_t off, off_t other, int reclen, long count, int kind, int tag)
+{
+	RQ(ROP_RECORD_LOOP);
+	(void)r;
+	rpath(q.p1, p);
+	q.a[0] = off; q.a[1] = reclen; q.a[2] = count; q.a[3] = kind; q.a[4] = tag; q.a[5] = other;
+	return rsend(&q, NULL, 0);
 }
 
 long r_append_loop_send(int fd, long n, int reclen, int id)

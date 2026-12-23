@@ -223,6 +223,20 @@ long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn);
    the same at off and off + page size; until the file stop exists or ms passed */
 enum { RL_STATX, RL_PWRITE, RL_PWRITE2 };
 long race_loop(int kind, int fd, const char *path, const char *stop, off_t off, size_t len, int byte, long ms);
+/*
+ * extend_run: record k (ext_record()) at (2k + parity) * reclen, so the two
+ * nodes write past each other's end of file; *behind counts the records the
+ * file already reached past.  record_run: a counter in the record [off, off +
+ * reclen) under a lock of just that record (kind 0 POSIX, 1 OFD); *bad is the
+ * first round that found another value than its own last one, -1 none;
+ * *seen counts the rounds after which the record at other had changed.
+ */
+void ext_record(char *b, int reclen, int tag, long k);
+long extend_run(int fd, int reclen, int parity, long count, int tag, more_fn more, void *arg, long *behind);
+long record_run(const char *path, off_t off, off_t other, int reclen, long count, int kind, int tag, more_fn more,
+		void *arg, long *bad, long *seen);
+void rec_fill(char *b, int reclen, int tag, long v);
+int record_check(const char *rec, int reclen, int tag, long v);
 int verify_append(const char *path, int nw, long n, int reclen);
 int verify_appends(const char *path, int nw, const long *n, int reclen, long *runs);
 
@@ -338,5 +352,8 @@ long r_exec_send(const char *p, int code, int ms);
 int r_exec(const char *p, int code, int ms);
 int r_mlock(int id, int lock);
 int r_mmap_private(int fd, size_t len, off_t off);
+off_t r_lseek(int fd, off_t off, int whence);
+long r_extend_loop_send(int fd, int reclen, int parity, long count, int tag);
+long r_record_loop_send(const char *p, off_t off, off_t other, int reclen, long count, int kind, int tag);
 
 #endif
