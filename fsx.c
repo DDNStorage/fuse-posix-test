@@ -8,9 +8,10 @@
  */
 #include "fp.h"
 
-#define FSX_MAX  (1L << 20)
-#define FSX_LEN  (64L << 10)
 #define FSX_HIST 12
+#define FSX_VWIN (4L << 20)	/* a verify of a larger window reads a random part this long */
+
+long long g_fsx_size = 1 << 20, g_fsx_base;
 
 struct fnode {
 	int fd;
@@ -123,6 +124,10 @@ static const char *hist_str(struct fhist *h, long upto)
 
 int fsx_run(bool two_nodes)
 {
+	/* offsets below are within the window; B is where it starts in the file */
+	const long FSX_MAX = g_fsx_size, FSX_LEN = g_fsx_size / 16 < (64 << 10) ? 64 << 10 :
+						    g_fsx_size / 16 > (4 << 20) ? 4 << 20 : g_fsx_size / 16;
+	const off_t B = g_fsx_base;
 	unsigned char *model = calloc(1, FSX_MAX + g_ps), *buf = malloc(FSX_LEN);
 	unsigned char *rb = malloc(FSX_MAX + g_ps);
 	struct fnode nd[2] = { { .fd = -1 }, { .fd = -1, .remote = true } };
@@ -131,15 +136,22 @@ int fsx_run(bool two_nodes)
 	long size = 0, i;
 	int ni = 0;
 
+	CHECK(model && buf && rb, "fsx: no memory for a %ld byte model", FSX_MAX);
 	nd[0].fd = TRY(open("fsx", O_RDWR | O_CREAT | O_TRUNC, 0644));
+	if (B && ftruncate(nd[0].fd, B)) {
+		if (errno == EFBIG || errno == EINVAL)
+			SKIP("the file cannot reach the fsx window at %lld: %s", (long long)B, en(errno));
+		FAIL("ftruncate to the fsx window at %lld: %s", (long long)B, en(errno));
+	}
 	if (two_nodes)
 		nd[1].fd = TRY(r_open("fsx", O_RDWR, 0));
 
 #define FSX_FAIL(...) do {						\
 	char _m[600];							\
 	snprintf(_m, sizeof(_m), __VA_ARGS__);				\
-	FAIL("op %ld/%d on node %c: %s; seed %u; last ops:%s",		\
-	     i, g_fsx_ops, "AB"[ni], _m, g_seed, hist_str(h, i));	\
+	FAIL("op %ld/%d on node %c: %s; seed %u%s; last ops:%s",	\
+	     i, g_fsx_ops, "AB"[ni], _m, g_seed, B ? " (offsets from the window at --fsx-base)" : "", \
+	     hist_str(h, i));						\
 } while (0)
 
 	for (i = 0; i <= g_fsx_ops; i++) {
@@ -192,7 +204,7 @@ int fsx_run(bool two_nodes)
 
 		if (!strcmp(name, "write")) {
 			fill_rnd(buf, len);
-			ssize_t k = n_pwrite(n, buf, len, off);
+			ssize_t k = n_pwrite(n, buf, len, B + off);
 			if (k != len)
 				FSX_FAIL("pwrite returned %zd (%s)", k, k < 0 ? en(errno) : "short");
 			memcpy(model + off, buf, len);
@@ -200,7 +212,7 @@ int fsx_run(bool two_nodes)
 				size = off + len;
 		} else if (!strcmp(name, "read")) {
 			long want = off + len > size ? size - off : len;
-			ssize_t k = n_pread(n, rb, len, off);
+			ssize_t k = n_pread(n, rb, len, B + off);
 			long d;
 
 			if (k != want)
@@ -210,7 +222,7 @@ int fsx_run(bool two_nodes)
 			if (d >= 0)
 				FSX_FAIL("read: byte 0x%llx is 0x%02x, want 0x%02x", off + d, rb[d], model[off + d]);
 		} else if (!strcmp(name, "truncate")) {
-			if (n_ftruncate(n, off))
+			if (n_ftruncate(n, B + off))
 				FSX_FAIL("ftruncate: %s", en(errno));
 			if (off < size)
 				memset(model + off, 0, size - off);
@@ -218,8 +230,8 @@ int fsx_run(bool two_nodes)
 		} else if (!strcmp(name, "stat")) {
 			if (n_fstat(n, &st))
 				FSX_FAIL("fstat: %s", en(errno));
-			if (st.st_size != size)
-				FSX_FAIL("fstat size %lld, want %ld", (long long)st.st_size, size);
+			if (st.st_size != B + size)
+				FSX_FAIL("fstat size %lld, want %lld", (long long)st.st_size, (long long)(B + size));
 		} else if (!strcmp(name, "mapread") || !strcmp(name, "mapwrite")) {
 			bool store = name[3] == 'w';
 			off_t pg = off & ~(g_ps - 1);
@@ -231,11 +243,11 @@ int fsx_run(bool two_nodes)
 				mend = (size + g_ps - 1) & ~(g_ps - 1);
 			if (store) {
 				fill_rnd(buf, len);
-				if (n_map(n, pg, end - pg, off - pg, buf, len, true))
+				if (n_map(n, B + pg, end - pg, off - pg, buf, len, true))
 					FSX_FAIL("mmap store: %s%s", en(errno), errno == EFAULT ? " (SIGBUS inside the file size this node reports)" : "");
 				memcpy(model + off, buf, len);
 			} else {
-				if (n_map(n, pg, mend - pg, 0, rb, mend - pg, false))
+				if (n_map(n, B + pg, mend - pg, 0, rb, mend - pg, false))
 					FSX_FAIL("mmap read: %s%s", en(errno), errno == EFAULT ? " (SIGBUS inside the file size this node reports)" : "");
 				d = memdiff(rb + (off - pg), model + off, len);
 				if (d >= 0)
@@ -255,20 +267,29 @@ int fsx_run(bool two_nodes)
 			if (n_reopen(n) < 0)
 				FSX_FAIL("reopen: %s", en(errno));
 		} else if (!strcmp(name, "verify")) {
-			ssize_t k = n_pread(n, rb, size + 1, 0);
+			/* all of it, or a random part of a large window; the last one all of it */
+			long vo = size > FSX_VWIN && i < g_fsx_ops ? (long)(rnd() % (size - FSX_VWIN + 1)) : 0;
+			long vl = size > FSX_VWIN && i < g_fsx_ops ? FSX_VWIN : size;
+			ssize_t k = n_pread(n, rb, vl + 1, B + vo);
 			long d;
 
-			if (k != size)
-				FSX_FAIL("verify: read %zd bytes, want %ld", k, size);
-			d = memdiff(rb, model, size);
+			if (k != vl + (vo + vl < size))
+				FSX_FAIL("verify: read %zd bytes at 0x%lx, want %ld", k, vo, vl + (vo + vl < size));
+			d = memdiff(rb, model + vo, vl);
 			if (d >= 0)
-				FSX_FAIL("verify: byte 0x%lx is 0x%02x, want 0x%02x", d, rb[d], model[d]);
+				FSX_FAIL("verify: byte 0x%lx is 0x%02x, want 0x%02x", vo + d, rb[d], model[vo + d]);
 		}
 	}
 	if (two_nodes) {
 		ni = 0;
-		CHECK(pread_full(nd[0].fd, rb, size + 1, 0) == size, "final read on node A: wrong size");
+		CHECK(pread_full(nd[0].fd, rb, size + 1, B) == size, "final read on node A: wrong size");
 		CHECK(memdiff(rb, model, size) < 0, "final content on node A differs from the model");
+	}
+	if (B) {	/* the hole below the window reads as zeros */
+		long n = B < (64 << 10) ? B : 64 << 10;
+
+		CHECK(pread_full(nd[0].fd, rb, n, B - n) == n && first_not(rb, 0, n) < 0,
+		      "the hole just below the fsx window at %lld does not read as zeros", (long long)B);
 	}
 	free(model);
 	free(buf);

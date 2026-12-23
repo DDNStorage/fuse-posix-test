@@ -240,6 +240,8 @@ int record_check(const char *rec, int reclen, int tag, long v);
 int verify_append(const char *path, int nw, long n, int reclen);
 int verify_appends(const char *path, int nw, const long *n, int reclen, long *runs);
 
+/* fsx works on [g_fsx_base, g_fsx_base + g_fsx_size) of its file; below is a hole */
+extern long long g_fsx_size, g_fsx_base;
 int fsx_run(bool two_nodes);
 
 /* io.c: whole-range read/write through one kernel I/O path */

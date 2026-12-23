@@ -173,6 +173,11 @@ Useful options:
     -P                POSIX only, skip [Linux] tests
     -s SEED           repeat a run (fsx prints its seed and op history)
     -n OPS            fsx and long-lived mmap length (default 2000)
+    --fsx-size N      fsx file window (default 1M); larger windows make
+                      operations of up to N/16 (at most 4M) that cross
+                      stripe and object boundaries
+    --fsx-base N      start the window at N in the file, e.g.
+                      --fsx-base 4095M --fsx-size 2M crosses 4 GiB
     -T SEC            per-test timeout (default 120)
     -k                keep test directories
 

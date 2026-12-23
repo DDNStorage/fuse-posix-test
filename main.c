@@ -318,6 +318,20 @@ static void mount_info(const char *path, char *out, size_t ol)
 	fclose(f);
 }
 
+/* 123, 64K, 4M, 4G (powers of 1024) */
+static long long size_arg(const char *s)
+{
+	char *e;
+	long long v = strtoll(s, &e, 0);
+
+	switch (*e) {
+	case 'k': case 'K': v <<= 10; e++; break;
+	case 'm': case 'M': v <<= 20; e++; break;
+	case 'g': case 'G': v <<= 30; e++; break;
+	}
+	return *e || v < 0 ? -1 : v;
+}
+
 static void usage(void)
 {
 	printf(
@@ -344,6 +358,10 @@ static void usage(void)
 "  -t MS     timestamp settle delay (default: probed, 30 or 1100 ms)\n"
 "  -T SEC    per-test timeout (default 120)\n"
 "  -n OPS    fsx operations (default 2000)\n"
+"  --fsx-size N  fsx file window, 4K to 1G (default 1M; K, M, G suffixes);\n"
+"            single operations reach up to N/16, at most 4M\n"
+"  --fsx-base N  start of the window in the file, rounded down to a page\n"
+"            (--fsx-base 4095M --fsx-size 2M crosses 4 GiB)\n"
 "  -s SEED   random seed (printed at start)\n"
 "  -k        keep the test directories\n"
 "  -v        print requirement and reference for every test\n"
@@ -390,6 +408,8 @@ int main(int argc, char **argv)
 		{ "serve", required_argument, NULL, 1 },
 		{ "listen", required_argument, NULL, 2 },
 		{ "same-mount", no_argument, NULL, 3 },
+		{ "fsx-size", required_argument, NULL, 4 },
+		{ "fsx-base", required_argument, NULL, 5 },
 		{ "help", no_argument, NULL, 'h' },
 		{ 0 }
 	};
@@ -423,6 +443,18 @@ int main(int argc, char **argv)
 			}
 			return listen_serve(optarg, argv[optind]);
 		case 3: g_same_mount = 1; break;
+		case 4:
+		case 5: {
+			long long v = size_arg(optarg);
+
+			if (v < 0 || (c == 4 && (v < 4096 || v > (1LL << 30)))) {
+				fprintf(stderr, "fuse_posix: --%s %s: want a size%s\n", c == 4 ? "fsx-size" : "fsx-base",
+					optarg, c == 4 ? " from 4K to 1G" : "");
+				return 2;
+			}
+			*(c == 4 ? &g_fsx_size : &g_fsx_base) = v;
+			break;
+		}
 		case 'p': peer = optarg; break;
 		case 'S': rbin = optarg; break;
 		case 'f': g_filter = optarg; break;
@@ -443,6 +475,7 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	g_fsx_base &= ~(long long)(g_ps - 1);
 	if (!realpath(argv[optind], real) || stat(real, &st) || !S_ISDIR(st.st_mode)) {
 		fprintf(stderr, "fuse_posix: %s: not a directory\n", argv[optind]);
 		return 2;
@@ -508,8 +541,9 @@ int main(int argc, char **argv)
 			printf("  clocks : node B %+.1f ms from node A (+-%.1f ms)%s\n", g_clock_off * 1e3, g_clock_err * 1e3,
 			       clocks_differ() ? ", more than the timestamp delay: cross-node time order is a WARN" : "");
 	}
-	printf("  euid %u%s, page size %ld, timestamp delay %d ms, fsx ops %d, seed %u (-s to repeat)\n\n",
-	       geteuid(), geteuid() ? " (root-only tests skipped)" : "", g_ps, g_tsdelay_ms, g_fsx_ops, g_seed);
+	printf("  euid %u%s, page size %ld, timestamp delay %d ms, fsx ops %d on [%lld,+%lld), seed %u (-s to repeat)\n\n",
+	       geteuid(), geteuid() ? " (root-only tests skipped)" : "", g_ps, g_tsdelay_ms, g_fsx_ops, g_fsx_base,
+	       g_fsx_size, g_seed);
 	fflush(stdout);
 
 	t0 = now_s();
