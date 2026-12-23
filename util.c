@@ -403,7 +403,10 @@ long write_loop(int fd, off_t off, size_t len, long count, int byte)
 	return count;
 }
 
-/* lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock, 2 OFD */
+/*
+ * lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock, 2 OFD.
+ * A lock wait ends after SAFE_MS at the latest: -EINTR.
+ */
 long counter_loop(const char *path, long count, int kind)
 {
 	int fd = open(path, O_RDWR);
@@ -414,9 +417,13 @@ long counter_loop(const char *path, long count, int kind)
 	for (i = 0; i < count; i++) {
 		char b[24] = { 0 };
 		long v;
+		int r;
 
-		if (kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) :
-		    kind == 1 ? flock(fd, LOCK_EX) : ofd(fd, F_OFD_SETLKW, F_WRLCK, 0, 0))
+		intr_arm(SAFE_MS, 0);
+		r = kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) :
+		    kind == 1 ? flock(fd, LOCK_EX) : ofd(fd, F_OFD_SETLKW, F_WRLCK, 0, 0);
+		intr_disarm();
+		if (r)
 			goto err;
 		if (pread(fd, b, 16, 0) < 0)
 			goto err;

@@ -156,6 +156,8 @@ int safe_copy(void *dst, const void *src, size_t len);
 int lk(int fd, int cmd, short type, off_t start, off_t len);
 int lk_get(int fd, short type, off_t start, off_t len, struct flock *out);
 int ofd(int fd, int cmd, short type, off_t start, off_t len);
+/* every blocking lock call is interrupted by a signal after this: a lost wakeup never hangs */
+#define SAFE_MS 15000
 void intr_arm(int ms, int restart_ms);
 void intr_disarm(void);
 extern volatile sig_atomic_t g_intr_hits;

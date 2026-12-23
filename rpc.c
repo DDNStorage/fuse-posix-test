@@ -1454,9 +1454,12 @@ long r_lockx_send(int fd, int cmd, short type, int whence, off_t start, off_t le
 	return rsend(&q, NULL, 0);
 }
 
+/* a blocking command ends after SAFE_MS at the latest (EINTR) */
 long r_lock_send(int fd, int cmd, short type, off_t start, off_t len)
 {
-	return r_lockx_send(fd, cmd, type, SEEK_SET, start, len, 0, 0);
+	bool wait = cmd == RL_SETLKW || cmd == RL_OFD_SETLKW;
+
+	return r_lockx_send(fd, cmd, type, SEEK_SET, start, len, wait ? SAFE_MS : 0, 0);
 }
 
 long r_lock_wait(long seq, struct flock *out)
@@ -1496,9 +1499,12 @@ long r_flock_send(int fd, int op, int intr_ms)
 	return rsend(&q, NULL, 0);
 }
 
+/* a blocking LOCK_SH or LOCK_EX ends after SAFE_MS at the latest (EINTR) */
 int r_flock(int fd, int op)
 {
-	return r_wait(r_flock_send(fd, op, 0), NULL);
+	bool wait = (op & (LOCK_SH | LOCK_EX)) && !(op & LOCK_NB);
+
+	return r_wait(r_flock_send(fd, op, wait ? SAFE_MS : 0), NULL);
 }
 
 int r_dup(int fd)

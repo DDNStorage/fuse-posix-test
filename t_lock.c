@@ -317,6 +317,8 @@ static int t_remote_lock_wait(void)
 	TRY(lk(lf, F_SETLK, F_UNLCK, 0, 10));
 	r = r_wait(seq, NULL);
 	t1 = now_s();
+	CHECK(r == 0 || errno != EINTR, "node B's F_SETLKW was not woken when node A unlocked: the safety signal ended its wait after %d s",
+	      SAFE_MS / 1000);
 	CHECK(r == 0, "node B F_SETLKW: %s", en(errno));
 	CHECK(t1 - t0 >= 0.3, "node B's F_SETLKW returned after %.3f s, before node A unlocked", t1 - t0);
 	if (t1 - tu > 2)
@@ -362,6 +364,14 @@ static int t_remote_lock_release(void)
 	return R_PASS;
 }
 
+/* why a counter loop ended early: its -errno, or a failed exchange with node B (errno) */
+static const char *loop_err(long r)
+{
+	if (r == -EINTR)
+		return "a lock wait did not end within 15 s, so the safety signal ended it (lost wakeup?)";
+	return en(r == -1 && errno ? errno : -r);
+}
+
 static int counter(int kind)
 {
 	const long N = 200;
@@ -373,8 +383,8 @@ static int counter(int kind)
 	CHECK(seq >= 0, "send: %s", en(errno));
 	lr = counter_loop("ctr", N, kind);
 	rr = r_wait(seq, NULL);
-	CHECK(lr == N, "node A loop: %s", en(-lr));
-	CHECK(rr == N, "node B loop: %s", en(errno));
+	CHECK(lr == N, "node A loop: %s", loop_err(lr));
+	CHECK(rr == N, "node B loop: %s", loop_err(rr));
 	CHECK(readfile("ctr", b, 16) == 16, "read counter");
 	v = strtol(b, NULL, 10);
 	CHECK(v == 2 * N, "counter is %ld after %ld locked increments on each node, want %ld: lost updates (%s locks or data coherence broken across nodes)",
@@ -430,7 +440,6 @@ static bool g_local;		/* process B runs on this node */
 static int g_bprobe;		/* process B's lock-free child, see b_try() */
 static char g_self[PATH_MAX];
 
-#define SAFE_MS   15000		/* every blocking call is interrupted after this: never hang */
 #define WAIT_US   300000	/* a waiter must still be blocked after this long */
 #define WAKE_SOFT 2.0		/* a waiter woken later than this after the release: WARN */
 #define TAIL      (1LL << 40)
@@ -2164,7 +2173,7 @@ static int count4(int kind)
 	static const char *const kn[] = { "fcntl", "flock", "OFD" };
 	const long N = 100;
 	char b[17] = { 0 };
-	long s1, s2, la, v;
+	long s1, s2, la, v, r;
 	int b2, old, st;
 	pid_t c;
 
@@ -2181,10 +2190,12 @@ static int count4(int kind)
 		_exit(counter_loop("ctr", N, kind) == N ? 0 : 1);
 	la = counter_loop("ctr", N, kind);
 	waitpid(c, &st, 0);
-	CHECK(la == N, "%s's %s loop: %s", NA, kn[kind], en(-la));
+	CHECK(la == N, "%s's %s loop: %s", NA, kn[kind], loop_err(la));
 	CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "the second process on %s failed its %s loop", NA, kn[kind]);
-	CHECK(r_wait(s1, NULL) == N, "%s's %s loop: %s", NB, kn[kind], en(errno));
-	CHECK(r_wait(s2, NULL) == N, "the second process on %s failed its %s loop: %s", NB, kn[kind], en(errno));
+	r = r_wait(s1, NULL);
+	CHECK(r == N, "%s's %s loop: %s", NB, kn[kind], loop_err(r));
+	r = r_wait(s2, NULL);
+	CHECK(r == N, "the second process on %s failed its %s loop: %s", NB, kn[kind], loop_err(r));
 	TRY(r_kill(b2, SIGKILL));
 	CHECK(readfile("ctr", b, 16) == 16, "read counter");
 	v = strtol(b, NULL, 10);
