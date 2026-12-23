@@ -216,35 +216,70 @@ static int child_eintr(void *arg)
 	return R_PASS;
 }
 
+static void setlkw_asleep(void *p)
+{
+	(void)!write(*(int *)p, "A", 1);
+}
+
+/* fd is readable within ms */
+static bool readable(int fd, int ms)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+
+	return poll(&p, 1, ms) > 0;
+}
+
 static int t_lock_setlkw(void)
 {
-	int fd, pfd[2], s;
-	double res[2];
+	int fd, apfd[2], rpfd[2], s, res[2];
+	double tu;
+	char c;
 	pid_t p;
 
 	TRY(mkfile_c("f", 'l', 100));
 	fd = TRY(open("f", O_RDWR));
 	TRY(lk(fd, F_SETLK, F_WRLCK, 0, 10));
-	TRY(pipe(pfd));
+	TRY(pipe(apfd));
+	TRY(pipe(rpfd));
 	fflush(NULL);
 	p = fork();
 	if (p == 0) {
-		int f = open("f", O_RDWR);
-		double t0 = now_s(), r[2];
+		struct asleep_watch aw = { .started = false };
+		int f = open("f", O_RDWR), r[2] = { -1, errno };
 
-		r[0] = f >= 0 ? lk(f, F_SETLKW, F_WRLCK, 0, 10) : -1;
-		r[1] = now_s() - t0;
-		(void)!write(pfd[1], r, sizeof(r));
+		if (f >= 0) {
+			asleep_start(&aw, setlkw_asleep, &apfd[1]);
+			intr_arm(SAFE_MS, 0);	/* a lost wakeup ends in EINTR */
+			r[0] = lk(f, F_SETLKW, F_WRLCK, 0, 10);
+			r[1] = errno;
+			intr_disarm();
+			asleep_stop(&aw);
+		}
+		(void)!write(rpfd[1], r, sizeof(r));
 		_exit(0);
 	}
-	usleep(300000);
+	close(apfd[1]);
+	close(rpfd[1]);
+	/* the child sleeps in F_SETLKW, and still does WAIT_US later: it waits for the lock */
+	if (!readable(apfd[0], ASLEEP_MS) || read(apfd[0], &c, 1) != 1)
+		SOFT("the child's F_SETLKW was not seen asleep within %d s, so the check that it waits rests on a timeout only",
+		     ASLEEP_MS / 1000);
+	usleep(WAIT_US);
+	if (readable(rpfd[0], 0)) {
+		CHECK(read(rpfd[0], res, sizeof(res)) == sizeof(res), "child result");
+		FAIL("F_SETLKW on a range another process holds a write lock on returned %d (%s) without waiting",
+		     res[0], res[0] ? en(res[1]) : "granted");
+	}
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 10));
-	CHECK(read(pfd[0], res, sizeof(res)) == sizeof(res), "child result");
+	tu = now_s();
+	CHECK(read(rpfd[0], res, sizeof(res)) == sizeof(res), "child result");
+	tu = now_s() - tu;
 	waitpid(p, &s, 0);
-	CHECK(res[0] == 0, "F_SETLKW failed");
-	CHECK(res[1] >= 0.2, "F_SETLKW returned after %.3f s although the lock was held 0.3 s", res[1]);
-	if (res[1] > 3)
-		SOFT("F_SETLKW woke up %.1f s after the unlock", res[1] - 0.3);
+	CHECK(res[0] != -1 || res[1] != EINTR,
+	      "F_SETLKW did not return within %d s after the unlock, so a signal ended it (lost wakeup?)", SAFE_MS / 1000);
+	CHECK(res[0] == 0, "F_SETLKW failed after the unlock: %s", en(res[1]));
+	if (tu > 3)
+		SOFT("F_SETLKW woke up %.1f s after the unlock", tu);
 	TRY(lk(fd, F_SETLK, F_WRLCK, 0, 10));
 	if (in_child(child_eintr, NULL) != R_PASS)
 		return R_FAIL;
