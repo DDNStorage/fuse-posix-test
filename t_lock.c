@@ -97,7 +97,12 @@ static int child_getlk(void *arg)
 	TRY(lk_get(fd, F_WRLCK, g->start, g->len, &fl));
 	CHECK(fl.l_type == g->want.l_type, "F_GETLK on [%lld,+%lld): type %d, want %d",
 	      (long long)g->start, (long long)g->len, fl.l_type, g->want.l_type);
-	if (fl.l_type != F_UNLCK)
+	if (fl.l_type == F_UNLCK)
+		CHECK(fl.l_whence == SEEK_SET && fl.l_start == g->start && fl.l_len == g->len && fl.l_pid == 0,
+		      "F_GETLK on the free range [%lld,+%lld) changed more than l_type: whence %d start %lld len %lld pid %d",
+		      (long long)g->start, (long long)g->len, fl.l_whence, (long long)fl.l_start, (long long)fl.l_len,
+		      fl.l_pid);
+	else
 		CHECK(fl.l_start == g->want.l_start && fl.l_len == g->want.l_len &&
 		      (!g->want.l_pid || fl.l_pid == g->want.l_pid),
 		      "F_GETLK: start %lld len %lld pid %d, want %lld %lld pid %d",
@@ -295,22 +300,26 @@ static int t_lock_ofd(void)
 	TRY(mkfile_c("f", 'l', 1000));
 	fd1 = TRY(open("f", O_RDWR));
 	fd2 = TRY(open("f", O_RDWR));
-	if (fcntl(fd1, F_OFD_SETLK, &fl)) {
-		if (errno == EINVAL)
-			SKIP("F_OFD_SETLK not supported");
-		FAIL("F_OFD_SETLK: %s", en(errno));
-	}
-	EXPECT_ERR(fcntl(fd2, F_OFD_SETLK, &f2), EAGAIN, EACCES);
+	if (fcntl(fd1, F_OFD_SETLK, &fl))
+		FAIL("F_OFD_SETLK on a regular file: %s (POSIX.1-2024 requires OFD-owned record locks on regular files)",
+		     en(errno));
+	errno = 0;
+	CHECK(fcntl(fd2, F_OFD_SETLK, &f2) < 0, "a second open file description got a conflicting OFD lock");
+	if (errno == EACCES)
+		SOFT("F_OFD_SETLK reported a conflict with EACCES; POSIX gives only EAGAIN (lock.ofd_life fails it)");
+	else
+		CHECK(errno == EAGAIN, "conflicting F_OFD_SETLK: %s, want EAGAIN", en(errno));
 	TRY(fcntl(fd2, F_OFD_GETLK, &q));
-	CHECK(q.l_type == F_WRLCK && q.l_pid == -1, "F_OFD_GETLK: type %d pid %d, want F_WRLCK and -1",
-	      q.l_type, q.l_pid);
+	CHECK(q.l_type == F_WRLCK && q.l_pid == -1 && q.l_whence == SEEK_SET && q.l_start == 0 && q.l_len == 100,
+	      "F_OFD_GETLK: type %d pid %d whence %d start %lld len %lld, want F_WRLCK, -1, SEEK_SET, 0 and 100", q.l_type,
+	      q.l_pid, q.l_whence, (long long)q.l_start, (long long)q.l_len);
 	EXPECT_ERR(lk(fd2, F_SETLK, F_WRLCK, 0, 10), EAGAIN, EACCES);
 	fd3 = TRY(open("f", O_RDONLY));
 	close(fd3);
 	PROBE(0, 10, F_WRLCK, true);
 	close(fd1);
 	CHECK(fcntl(fd2, F_OFD_SETLK, &f2) == 0, "OFD lock not released by closing its descriptor: %s", en(errno));
-	return R_PASS;
+	DONE();
 }
 
 static int child_flock(void *arg)
@@ -683,8 +692,15 @@ static int expect(char side, int kind, short type, off_t s, off_t l, bool held, 
 	int r = probe_on(side, kind, type, s, l);
 	const char *who = side == 'A' ? NA : NB;
 
-	if (held ? busy(r) : r == 0)
+	if (held ? busy(r) : r == 0) {
+		static bool warned;
+
+		if (held && kind == K_OFD && r == EACCES && !warned) {
+			warned = true;
+			SOFT("F_OFD_SETLK reported a conflict with EACCES; POSIX gives only EAGAIN (lock.ofd_life fails it)");
+		}
 		return 0;
+	}
 	if (r >= E_OPEN)
 		setmsg("line %d: the probe process on %s failed: %s", line, who,
 		       r == E_OPEN ? "cannot open the file" : r == E_PEER ? "peer lost" : "killed");
@@ -692,8 +708,9 @@ static int expect(char side, int kind, short type, off_t s, off_t l, bool held, 
 		setmsg("line %d: a lock-free process on %s got %s, which must conflict", line, who,
 		       lkdesc(kind, type, s, l));
 	else if (held)
-		setmsg("line %d: a lock-free process on %s: %s failed with %s, want EAGAIN or EACCES",
-		       line, who, lkdesc(kind, type, s, l), en(r));
+		setmsg("line %d: a lock-free process on %s: %s failed with %s, want %s",
+		       line, who, lkdesc(kind, type, s, l), en(r),
+		       kind == K_OFD ? "EAGAIN" : kind == K_FLOCK ? "EWOULDBLOCK" : "EAGAIN or EACCES");
 	else
 		setmsg("line %d: a lock-free process on %s cannot take %s: %s", line, who,
 		       lkdesc(kind, type, s, l), en(r));
@@ -776,6 +793,9 @@ static void report_asleep(void *p)
  * A process on node A locks P (wait: the blocking form, with a SA_RESTART
  * signal after restart_ms) and holds what it got until waiter_end().
  */
+/* when set, the next waiter's signal comes after this many ms instead of SAFE_MS */
+static int s_waiter_intr_ms;
+
 static int waiter_start(struct waiter *w, int kind, bool wait, short type, off_t s, off_t l,
 			int restart_ms)
 {
@@ -799,7 +819,7 @@ static int waiter_start(struct waiter *w, int kind, bool wait, short type, off_t
 
 			if (wait)
 				asleep_start(&aw, report_asleep, &pfd[1]);
-			intr_arm(SAFE_MS, restart_ms);
+			intr_arm(s_waiter_intr_ms ? s_waiter_intr_ms : SAFE_MS, restart_ms);
 			res.ret = do_lock(fd, kind, wait, type, s, l);
 			res.err = errno;
 			intr_disarm();
@@ -1161,6 +1181,8 @@ static int sc_range(void)
 	static const char *neg = "l_start 500 with l_len -100 locks [400,500)";
 	struct flock g;
 	int fd, bf;
+	double t0;
+	long seq;
 
 	TRY(mkfile_c("f", 'r', 1000));
 	fd = TRY(open("f", O_RDWR));
@@ -1173,12 +1195,11 @@ static int sc_range(void)
 	HELD('B', K_POSIX, F_WRLCK, 100, 1, "%s", cur);
 	HELD('B', K_POSIX, F_WRLCK, 199, 1, "%s", cur);
 	FREE('B', K_POSIX, F_WRLCK, 200, 1, "%s", cur);
-	TRY(r_lock(bf, RL_GETLK, F_WRLCK, 0, 0, &g));
-	CHECK(g.l_type == F_WRLCK && g.l_start == 100 && g.l_len == 100,
-	      "%s's F_GETLK on the whole file: %s %s, want %s's write lock [100,200)", NB, tn(g.l_type),
-	      rg(g.l_start, g.l_len), NA);
-	if (g.l_whence != SEEK_SET)
-		SOFT("F_GETLK returned l_whence %d, not SEEK_SET", g.l_whence);
+	/* the blocking lock comes back as SEEK_SET, whatever the request used */
+	TRY(r_lockx(bf, RL_GETLK, F_WRLCK, SEEK_END, -1000, 0, 0, &g));
+	CHECK(g.l_type == F_WRLCK && g.l_whence == SEEK_SET && g.l_start == 100 && g.l_len == 100,
+	      "%s's F_GETLK on the whole file given as SEEK_END -1000: %s %s l_whence %d, want %s's write lock [100,200) with l_whence SEEK_SET",
+	      NB, tn(g.l_type), rg(g.l_start, g.l_len), g.l_whence, NA);
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
 
 	/* SEEK_END is relative to the size at the time of the call: the lock does not move */
@@ -1194,6 +1215,20 @@ static int sc_range(void)
 	TRY(ftruncate(fd, 0));
 	HELD('B', K_POSIX, F_WRLCK, 920, 1, "the file was truncated to 0 bytes: the size does not change locks");
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
+
+	/* F_SETLKW fixes its range before it blocks: a size change while it waits does not move it */
+	TRY(ftruncate(fd, 1000));
+	TRY(lk(fd, F_SETLK, F_WRLCK, 900, 50));
+	seq = r_lockx_send(bf, RL_SETLKW, F_WRLCK, SEEK_END, -100, 50, SAFE_MS, 0);
+	B_BLOCKED(seq, "%s holds [900,950); %s waits for SEEK_END -100 with l_len 50 of 1000 bytes", NA, NB);
+	CHECK(pwrite(fd, "x", 1, 2999) == 1, "pwrite: %s", en(errno));
+	t0 = now_s();
+	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 900, 50, "the holder unlocked");
+	FREE('A', K_POSIX, F_WRLCK, 2900, 50,
+	     "%s's F_SETLKW for SEEK_END -100 blocked at 1000 bytes and the file grew to 3000 meanwhile: the range stays [900,950)", NB);
+	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
+	TRY(ftruncate(fd, 0));
 
 	/* negative l_len: [l_start + l_len, l_start) */
 	TRY(lk(fd, F_SETLK, F_WRLCK, 500, -100));
@@ -1219,6 +1254,14 @@ static int sc_range(void)
 	CHECK(g.l_type == F_WRLCK && g.l_start == 5000 && g.l_len == 0,
 	      "%s's F_GETLK at 2^40+100: %s %s, want the write lock [5000,inf) (l_len 0), which replaced [2^40,2^40+10)",
 	      NB, tn(g.l_type), rg(g.l_start, g.l_len));
+	/* an unlock ending at the largest offset, of a lock with l_len 0, unlocks to the end */
+	TRY(lk(fd, F_SETLK, F_UNLCK, 6000, OFFMAX - 6000 + 1));
+	HELD('B', K_POSIX, F_WRLCK, 5999, 1, "%s unlocked [6000,OFFMAX] of its lock [5000,inf)", NA);
+	FREE('B', K_POSIX, F_WRLCK, 6000, 0, "%s unlocked [6000,OFFMAX] of its lock [5000,inf) (l_len 0): that unlocks from 6000 with l_len 0", NA);
+	TRY(r_lock(bf, RL_GETLK, F_WRLCK, 0, 0, &g));
+	CHECK(g.l_type == F_WRLCK && g.l_start == 5000 && g.l_len == 1000,
+	      "%s's F_GETLK after %s unlocked [6000,OFFMAX] of [5000,inf): %s %s, want [5000,6000)", NB, NA, tn(g.l_type),
+	      rg(g.l_start, g.l_len));
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
 	TRY(lk(fd, F_SETLK, F_WRLCK, OFFMAX, 1));
 	HELD('B', K_POSIX, F_WRLCK, OFFMAX, 1, "the largest offset off_t can address can be locked");
@@ -1344,7 +1387,7 @@ static int sc_replace(void)
 static int sc_getlk(void)
 {
 	struct flock g;
-	int fd, fo, bro, bo;
+	int fd, fo, bro, bo, r;
 	pid_t bp = 0;
 
 	TRY(mkfile_c("f", 'g', 1000));
@@ -1357,17 +1400,28 @@ static int sc_getlk(void)
 	TRY(r_lock(bro, RL_GETLK, F_RDLCK, 0, 10, &g));
 	CHECK(g.l_type == F_UNLCK, "%s's F_GETLK for a read lock on [0,10) reports a %s lock %s; %s's read lock does not block it",
 	      NB, tn(g.l_type), rg(g.l_start, g.l_len), NA);
-	TRY(r_lock(bro, RL_GETLK, F_WRLCK, 5, 1, &g));
+	r = r_lock(bro, RL_GETLK, F_WRLCK, 5, 1, &g);
+	if (r && errno == EBADF) {	/* [EBADF] lists only the set commands */
+		SOFT("%s's F_GETLK for a write lock through a read-only descriptor failed with EBADF", NB);
+		r_close(bro);
+		bro = TRY(r_open("f", O_RDWR, 0));
+		r = r_lock(bro, RL_GETLK, F_WRLCK, 5, 1, &g);
+	}
+	CHECK(!r, "%s's F_GETLK for a write lock at 5: %s", NB, en(errno));
 	CHECK(g.l_type == F_RDLCK && g.l_start == 0 && g.l_len == 10,
 	      "%s's F_GETLK for a write lock at 5, through a read-only descriptor: %s %s, want %s's read lock [0,10)",
 	      NB, tn(g.l_type), rg(g.l_start, g.l_len), NA);
 	if (g_local)
-		CHECK(g.l_pid == getpid(), "%s's F_GETLK: l_pid %d, want %d, the process that holds the lock",
-		      NB, g.l_pid, getpid());
-	TRY(r_lock(bro, RL_GETLK, F_WRLCK, 50, 7, &g));
-	CHECK(g.l_type == F_UNLCK && g.l_start == 50 && g.l_len == 7,
-	      "%s's F_GETLK on the free range [50,57): %s %s, want F_UNLCK and the rest of the structure unchanged",
-	      NB, tn(g.l_type), rg(g.l_start, g.l_len));
+		LATE(g.l_pid == getpid(), "%s's F_GETLK: l_pid %d, want %d, the process that holds the lock",
+		     NB, g.l_pid, getpid());
+	/* nothing blocks: only l_type changes (to F_UNLCK), whence, start, len and pid stay */
+	for (int c = RL_GETLK; c; c = c == RL_GETLK ? RL_OFD_GETLK : 0) {
+		TRY(r_lockx(bro, c, F_WRLCK, SEEK_END, -950, 7, 0, &g));
+		CHECK(g.l_type == F_UNLCK && g.l_whence == SEEK_END && g.l_start == -950 && g.l_len == 7 && g.l_pid == 0,
+		      "%s's %s on the free range [50,57) given as SEEK_END -950: %s l_whence %d l_start %lld l_len %lld l_pid %d, want F_UNLCK and the rest unchanged",
+		      NB, c == RL_GETLK ? "F_GETLK" : "F_OFD_GETLK", tn(g.l_type), g.l_whence, (long long)g.l_start,
+		      (long long)g.l_len, g.l_pid);
+	}
 	TRY(lk(fd, F_SETLK, F_WRLCK, 100, 0));
 	TRY(r_lock(bro, RL_GETLK, F_WRLCK, 200, 10, &g));
 	CHECK(g.l_type == F_WRLCK && g.l_start == 100 && g.l_len == 0,
@@ -1406,6 +1460,17 @@ static int sc_getlk(void)
 	      "%s's F_GETLK through another descriptor at 305: %s, want its own OFD lock (an OFD lock blocks every process-owned lock, the caller's too)",
 	      NA, tn(g.l_type));
 	LATE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for its own OFD lock, want -1", NA, g.l_pid);
+
+	/* F_OFD_GETLK reports the caller's own process-owned lock: it would block an OFD lock */
+	TRY(lk(fd, F_SETLK, F_WRLCK, 600, 10));
+	g = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 605, .l_len = 1 };
+	TRY(fcntl(fo, F_OFD_GETLK, &g));
+	CHECK(g.l_type == F_WRLCK && g.l_start == 600 && g.l_len == 10,
+	      "%s's F_OFD_GETLK at 605: %s %s, want its own process-owned write lock [600,610) (it blocks every OFD lock, the caller's too)",
+	      NA, tn(g.l_type), rg(g.l_start, g.l_len));
+	LATE(g.l_pid == getpid(), "%s's F_OFD_GETLK reports l_pid %d for its own process-owned lock, want %d", NA,
+	     g.l_pid, getpid());
+	TRY(lk(fd, F_SETLK, F_UNLCK, 600, 10));
 
 	/* process B's OFD lock, and its process-owned lock seen through an OFD query */
 	bo = TRY(r_open("f", O_RDWR, 0));
@@ -1491,9 +1556,9 @@ static int sc_owners(void)
 	fflush(NULL);
 	c = fork();
 	if (c == 0) {
-		r = lk(fd, F_SETLK, F_WRLCK, 80, 10);
+		r = lk(fd, F_SETLK, F_WRLCK, 80, 10) ? errno : 0;
 		close(fd);
-		_exit(r ? 0 : 1);
+		_exit(r == EAGAIN || r == EACCES ? 0 : 1);	/* refused as a conflict, not for any reason */
 	}
 	waitpid(c, &st, 0);
 	CHECK(WIFEXITED(st) && !WEXITSTATUS(st),
@@ -1685,6 +1750,30 @@ static int sc_eintr(void)
 		usleep(100000);
 		FREE('A', K_POSIX, F_WRLCK, 0, 10, "%s's %s F_SETLKW was interrupted: the lock operation shall not be done, not even later",
 		     NB, kname[kind]);
+	}
+
+	/* the same for a waiter of process A (on remote: node A's FUSE_INTERRUPT) */
+	for (int kind = K_POSIX; kind <= K_OFD; kind++) {
+		struct wres res;
+		bool done;
+
+		TRY(r_lock(bf, RL_SETLK, F_WRLCK, 300, 10, NULL));
+		s_waiter_intr_ms = 300;
+		r = waiter_start(&w, kind, true, F_WRLCK, 300, 10, 0);
+		s_waiter_intr_ms = 0;
+		CHECK(!r, "fork: %s", en(errno));
+		done = waiter_result(&w, 3000, &res);
+		if (!done || res.ret >= 0 || res.err != EINTR) {
+			waiter_end(&w);
+			FAIL("a process on %s: its %s F_SETLKW, interrupted by a signal while %s held the lock: %s, want EINTR",
+			     NA, kname[kind], NB, !done ? "not interrupted within 3 s" : res.ret ? en(res.err) : "granted");
+		}
+		TRY(r_lock(bf, RL_SETLK, F_UNLCK, 300, 10, NULL));
+		usleep(100000);
+		FREE('B', K_POSIX, F_WRLCK, 300, 10,
+		     "a process on %s whose %s F_SETLKW was interrupted is still alive: the lock operation shall not be done, not even later",
+		     NA, kname[kind]);
+		waiter_end(&w);
 	}
 
 	/* a waiter killed while it waits leaves nothing behind */
@@ -2105,6 +2194,22 @@ static int sc_close_now(void)
 	HELD('A', K_POSIX, F_WRLCK, 200, 10, "%s holds a write lock on [200,210)", NB);
 	TRY(r_close(bg));
 	GONE('A', K_POSIX, F_WRLCK, 200, 10, "%s closed a dup() of the locking descriptor", NB);
+
+	/* an implicit close, by dup2() onto a descriptor of the file, counts too (XSH 2.9.7) */
+	{
+		int pp[2];
+
+		TRY(lk(fd, F_SETLK, F_WRLCK, 0, 10));
+		fg = TRY(open("g", O_RDONLY));
+		TRY(pipe(pp));
+		HELD('B', K_POSIX, F_WRLCK, 0, 10, "%s holds a write lock on [0,10)", NA);
+		TRY(dup2(pp[0], fg));
+		GONE('B', K_POSIX, F_WRLCK, 0, 10,
+		     "%s's dup2() onto a descriptor of the file closed it, which removes the process's locks on the file", NA);
+		close(pp[0]);
+		close(pp[1]);
+		close(fg);
+	}
 	return R_PASS;
 }
 
@@ -2144,9 +2249,21 @@ static int sc_names(void)
 
 /* ------------------------------------------------------------ many locks */
 
+/* lock i of *n failed: ENOLCK (a system limit, which POSIX allows) shortens the run */
+static int many_limit(int *n, int i, const char *who)
+{
+	if (errno != ENOLCK || !i) {
+		setmsg("%s's lock %d of %d: %s", who, i, *n, en(errno));
+		return -1;
+	}
+	SOFT("%s reached the system's lock limit after %d locks (ENOLCK)", who, i);
+	*n = i;
+	return 0;
+}
+
 static int sc_many(void)
 {
-	const int n = 500;
+	int n = 500;
 	struct flock g;
 	double t0, dt;
 	int fd, fo, bf;
@@ -2156,7 +2273,11 @@ static int sc_many(void)
 	bf = TRY(r_open("f", O_RDWR, 0));
 	t0 = now_s();
 	for (int i = 0; i < n; i++)
-		TRY(lk(fd, F_SETLK, i & 1 ? F_RDLCK : F_WRLCK, i * 20, 10));
+		if (lk(fd, F_SETLK, i & 1 ? F_RDLCK : F_WRLCK, i * 20, 10)) {
+			if (many_limit(&n, i, NA))
+				return R_FAIL;
+			break;
+		}
 	dt = now_s() - t0;
 	for (int k = 0; k < 40; k++) {
 		int i = rnd() % n;
@@ -2176,7 +2297,11 @@ static int sc_many(void)
 	      NA, NB, tn(g.l_type), rg(g.l_start, g.l_len));
 
 	for (int i = 0; i < n; i++)
-		TRY(r_lock(bf, RL_SETLK, F_RDLCK, i * 20 + 5, 10, NULL));
+		if (r_lock(bf, RL_SETLK, F_RDLCK, i * 20 + 5, 10, NULL)) {
+			if (many_limit(&n, i, NB))
+				return R_FAIL;
+			break;
+		}
 	for (int k = 0; k < 40; k++) {
 		int i = rnd() % n;
 
@@ -2192,7 +2317,11 @@ static int sc_many(void)
 
 	fo = TRY(open("f", O_RDWR));
 	for (int i = 0; i < n; i++)
-		TRY(ofd(fo, F_OFD_SETLK, F_WRLCK, i * 20, 10));
+		if (ofd(fo, F_OFD_SETLK, F_WRLCK, i * 20, 10)) {
+			if (many_limit(&n, i, NA))
+				return R_FAIL;
+			break;
+		}
 	bf = TRY(r_open("f", O_RDWR, 0));
 	for (int k = 0; k < 20; k++) {
 		int i = rnd() % n;
@@ -2226,6 +2355,7 @@ struct model {
 	char hist[24][96];
 	long nh;
 	bool pid_noted;
+	int eacces;			/* OFD conflicts reported with EACCES */
 };
 
 static short m_type(int v)
@@ -2337,6 +2467,8 @@ static int sc_model(void)
 			else
 				MCHECK(!r, "%s's %s lock on %s failed with %s, but nothing there conflicts", who ? NB : NA,
 				       tn(t), rg(s, l), en(e));
+			if (conflict && e == EACCES && m->ofd[who] && !m->eacces++)
+				SOFT("F_OFD_SETLK reported a conflict with EACCES; POSIX gives only EAGAIN (lock.ofd_life fails it)");
 			if (!r)
 				for (int u = lo; u <= hi; u++)
 					m->st[who][u] = t == F_RDLCK ? 1 : t == F_WRLCK ? 2 : 0;
@@ -2582,6 +2714,7 @@ static int t_lock_errors(void)
 	EXPECT_ERR(lk(ro, F_SETLKW, F_WRLCK, 0, 10), EBADF);
 	EXPECT_ERR(lk(wo, F_SETLK, F_RDLCK, 0, 10), EBADF);
 	EXPECT_ERR(ofd(ro, F_OFD_SETLK, F_WRLCK, 0, 10), EBADF);
+	EXPECT_ERR(ofd(ro, F_OFD_SETLKW, F_WRLCK, 0, 10), EBADF);
 	EXPECT_ERR(ofd(wo, F_OFD_SETLK, F_RDLCK, 0, 10), EBADF);
 	TRY(lk(ro, F_SETLK, F_RDLCK, 0, 10));
 	TRY(lk(wo, F_SETLK, F_WRLCK, 20, 10));
@@ -2600,7 +2733,11 @@ static int t_lock_errors(void)
 	EXPECT_ERR(fcntl(rw, F_SETLK, &fl), EINVAL);
 	fl = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 10 };
 	EXPECT_ERR(fcntl(rw, 0x7fff, &fl), EINVAL);
+	fl = (struct flock){ .l_type = 42, .l_whence = SEEK_SET, .l_len = 10 };
+	EXPECT_ERR(fcntl(rw, F_OFD_SETLK, &fl), EINVAL);
 	EXPECT_ERR(lk(rw, F_SETLK, F_WRLCK, -1, 10), EINVAL);
+	EXPECT_ERR(lk_get(rw, F_WRLCK, -1, 10, &fl), EINVAL);
+	EXPECT_ERR(ofd(rw, F_OFD_SETLK, F_WRLCK, -1, 10), EINVAL);
 	EXPECT_ERR(lk(rw, F_SETLK, F_WRLCK, 10, -20), EINVAL);
 	EXPECT_ERR(lkw(rw, F_SETLK, F_WRLCK, SEEK_END, -101, 10), EINVAL);
 	TRY(lseek(rw, 5, SEEK_SET));
@@ -2612,8 +2749,33 @@ static int t_lock_errors(void)
 	EXPECT_ERR(lk(rw, F_SETLK, F_WRLCK, OFFMAX, 2), EOVERFLOW);
 	EXPECT_ERR(lk(rw, F_SETLK, F_WRLCK, 2, OFFMAX), EOVERFLOW);
 	EXPECT_ERR(lkw(rw, F_SETLK, F_WRLCK, SEEK_END, OFFMAX, 1), EOVERFLOW);
+	EXPECT_ERR(lk_get(rw, F_WRLCK, OFFMAX, 2, &fl), EOVERFLOW);
+	EXPECT_ERR(ofd(rw, F_OFD_SETLK, F_WRLCK, OFFMAX, 2), EOVERFLOW);
+	fl = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = OFFMAX, .l_len = 2 };
+	EXPECT_ERR(fcntl(rw, F_OFD_GETLK, &fl), EOVERFLOW);
 	TRY(lk(rw, F_SETLK, F_WRLCK, OFFMAX, 1));
 	TRY(lk(rw, F_SETLK, F_WRLCK, 1, OFFMAX));
+	TRY(lk(rw, F_SETLK, F_UNLCK, 0, 0));
+	/* l_pid is ignored on input for F_SETLK and F_GETLK */
+	fl = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 40, .l_len = 10, .l_pid = 12345 };
+	TRY(fcntl(rw, F_SETLK, &fl));
+	fl = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 40, .l_len = 10, .l_pid = 12345 };
+	TRY(fcntl(rw, F_GETLK, &fl));
+	CHECK(fl.l_type == F_UNLCK, "F_GETLK with l_pid 12345 on input reports the caller's own lock (type %d, pid %d)",
+	      fl.l_type, fl.l_pid);
+	c = fork();
+	if (c == 0) {
+		struct flock g;
+
+		_exit(!lk_get(rw, F_WRLCK, 40, 10, &g) && g.l_type == F_WRLCK && g.l_pid == getppid() ? 0 : 1);
+	}
+	{
+		int st;
+
+		waitpid(c, &st, 0);
+		CHECK(WIFEXITED(st) && !WEXITSTATUS(st),
+		      "a lock set with l_pid 12345 on input is not reported to another process as the caller's");
+	}
 	TRY(lk(rw, F_SETLK, F_UNLCK, 0, 0));
 	return R_PASS;
 }
@@ -2692,8 +2854,11 @@ static int t_lock_threads(void)
 	TRY(ofd(f1, F_OFD_SETLK, F_WRLCK, 50, 10));
 	a = (struct targ){ .fd = f2, .cmd = F_OFD_SETLK, .type = F_WRLCK, .s = 50, .l = 10 };
 	CHECK(thr_call(&a, 5000), "another thread's F_OFD_SETLK did not return");
-	CHECK(a.ret && a.err == EAGAIN, "another thread's F_OFD_SETLK on [50,60) through its own open file description: %s, want EAGAIN",
+	CHECK(a.ret && (a.err == EAGAIN || a.err == EACCES),
+	      "another thread's F_OFD_SETLK on [50,60) through its own open file description: %s, want EAGAIN",
 	      a.ret ? en(a.err) : "granted");
+	if (a.err == EACCES)
+		SOFT("F_OFD_SETLK reported a conflict with EACCES; POSIX gives only EAGAIN (lock.ofd_life fails it)");
 	a = (struct targ){ .fd = f2, .cmd = F_OFD_SETLKW, .type = F_WRLCK, .s = 50, .l = 10 };
 	if (pthread_create(&t, NULL, thr_lock, &a))
 		FAIL("pthread_create failed");
@@ -2742,9 +2907,29 @@ static int recv_fd(int s)
 	return fd;
 }
 
+/*
+ * Linux keeps an OFD or flock() lock while anything references the open
+ * file description; POSIX removes OFD-owned locks when the last file
+ * descriptor is closed.  1: still held, 0: gone (WARN), -1: probe failed.
+ */
+static int refs_held(int kind, const char *after)
+{
+	int r = a_try(kind, F_WRLCK, 0, 10);
+
+	if (busy(r))
+		return 1;
+	if (r) {
+		setmsg("probe for the %s lock: %s", kname[kind], en(r));
+		return -1;
+	}
+	SOFT("the %s lock went when the last descriptor was closed although %s still referenced the open file description (POSIX removes OFD-owned locks at the last close of a descriptor; Linux keeps them)",
+	     kname[kind], after);
+	return 0;
+}
+
 static int t_lock_ofd_refs(void)
 {
-	int fd, sv[2];
+	int fd, sv[2], h;
 	void *p;
 
 	NA = "this node";
@@ -2756,27 +2941,29 @@ static int t_lock_ofd_refs(void)
 		p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
 		CHECK(p != MAP_FAILED, "mmap: %s", en(errno));
 		close(fd);
-		HELD('A', kind, F_WRLCK, 0, 10, "the descriptor is closed, but a mapping keeps the open file description, and with it the %s lock",
-		     kname[kind]);
+		if ((h = refs_held(kind, "a mapping")) < 0)
+			return R_FAIL;
 		munmap(p, 4096);
-		SOON('A', kind, F_WRLCK, 0, 10, "the mapping, the last reference to the open file description, was removed: the %s lock must go",
-		     kname[kind]);
+		if (h)
+			SOON('A', kind, F_WRLCK, 0, 10, "the mapping, the last reference to the open file description, was removed: the %s lock must go",
+			     kname[kind]);
 
 		fd = TRY(open("f", O_RDWR));
 		TRY(do_lock(fd, kind, false, F_WRLCK, 0, 10));
 		TRY(socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
 		TRY(send_fd(sv[0], fd));
 		close(fd);
-		HELD('A', kind, F_WRLCK, 0, 10, "the only descriptor was closed while a copy was in flight in a unix socket (SCM_RIGHTS): the open file description and its %s lock stay",
-		     kname[kind]);
+		if ((h = refs_held(kind, "a copy in flight in a unix socket (SCM_RIGHTS)")) < 0)
+			return R_FAIL;
 		fd = TRY(recv_fd(sv[1]));
-		HELD('A', kind, F_WRLCK, 0, 10, "the descriptor in flight was received");
+		if (h)
+			HELD('A', kind, F_WRLCK, 0, 10, "the descriptor in flight was received");
 		close(fd);
 		GONE('A', kind, F_WRLCK, 0, 10, "the received descriptor, the last one of the open file description, was closed");
 		close(sv[0]);
 		close(sv[1]);
 	}
-	return R_PASS;
+	DONE();
 }
 
 /* ------------------------------------------------------------ tables */
@@ -2784,12 +2971,12 @@ static int t_lock_ofd_refs(void)
 #define F(x) "functions/" x ".html"
 
 #define W_RANGE    "XSH fcntl() l_whence, l_start, l_len"
-#define Q_RANGE    "SEEK_CUR and SEEK_END ranges, negative l_len, locks beyond the end of the file and up to the largest offset, unaffected by size changes; the other process resolves SEEK_END against the size just set."
+#define Q_RANGE    "SEEK_CUR and SEEK_END ranges, negative l_len, locks beyond the end of the file and up to the largest offset, unaffected by size changes, also while F_SETLKW waits; an unlock to the largest offset ends a lock with l_len 0; F_GETLK answers with SEEK_SET; the other process resolves SEEK_END against the size just set."
 #define W_REPLACE  "XSH fcntl() F_SETLK"
 #define Q_REPLACE  "Unlocking part of a lock splits it, a new lock replaces the type byte by byte, a failed upgrade keeps the old lock, a waiting upgrade or reader proceeds after a partial unlock or a downgrade."
 #define W_GETLK    "XSH fcntl() F_GETLK, F_OFD_GETLK"
-#define Q_GETLK    "F_GETLK reports the blocking lock with its range and holder (F_UNLCK and the rest unchanged if none), never the caller's own, l_len 0 for a lock to the end, l_pid -1 for an OFD-owned lock."
-#define W_OWNERS   "XSH fcntl() DESCRIPTION"
+#define Q_GETLK    "F_GETLK reports the blocking lock with its range and holder (F_UNLCK and the rest unchanged if none), never the caller's own, l_len 0 for a lock to the end, l_pid -1 for an OFD-owned lock; F_OFD_GETLK reports the caller's own process-owned lock."
+#define W_OWNERS   "XSH fcntl() DESCRIPTION, XSH fork()"
 #define Q_OWNERS   "Every process is a lock owner of its own, also two on one node; a child neither inherits its parent's locks nor releases them by closing its copy of a descriptor or by exiting."
 #define W_WAKE     "XSH fcntl() F_SETLKW, F_OFD_SETLKW"
 #define Q_WAKE     "A waiter wakes on unlock, on a partial unlock or downgrade that frees its range, on close() of any descriptor of the file, on the holder's exit and on the last close of an OFD; not on an unrelated unlock."
@@ -2797,7 +2984,7 @@ static int t_lock_ofd_refs(void)
 #define Q_READERS  "A writer waits for every reader; readers waiting for a writer all proceed together when it unlocks."
 #define W_EINTR    "XSH fcntl() [EINTR]"
 #define Q_EINTR    "A signal ends F_SETLKW and F_OFD_SETLKW with EINTR and the lock operation is not done; a waiter killed while it waits leaves no lock behind."
-#define W_RESTART  "signal(7) SA_RESTART, fcntl(2)"
+#define W_RESTART  "signal(7) SA_RESTART, fcntl_locking(2)"
 #define Q_RESTART  "F_SETLKW and F_OFD_SETLKW interrupted by a handler with SA_RESTART are restarted and keep waiting."
 #define W_DEADLOCK "XSH fcntl() [EDEADLK]"
 #define Q_DEADLOCK "A deadlock of two processes (crossed write locks, or two readers upgrading) fails with EDEADLK; detection is optional (WARN when the wait has to be interrupted)."
@@ -2805,12 +2992,12 @@ static int t_lock_ofd_refs(void)
 #define Q_EXEC     "Locks survive exec unless exec closes a descriptor of the file (FD_CLOEXEC), which removes all the process's locks on it; an OFD lock goes when exec closes its last descriptor."
 #define W_OFD      "XSH fcntl() F_OFD_SETLK (Issue 8)"
 #define Q_OFD      "OFD locks conflict with other open file descriptions and with every process-owned lock (EAGAIN), are shared through dup() and fork(), and are removed when the last descriptor is closed, before close() returns."
-#define W_CLOSE    "XSH close(), XSH fcntl()"
-#define Q_CLOSE    "close() of any descriptor of the file (by another name, a dup()) or the process's exit removes its locks before the call returns, as the other process sees at once."
+#define W_CLOSE    "XSH close(), XSH fcntl(), XSH 2.9.7"
+#define Q_CLOSE    "close() of any descriptor of the file (by another name, a dup(), or implicitly by dup2()) or the process's exit removes its locks before the call returns, as the other process sees at once."
 #define W_NAMES    "XSH fcntl() DESCRIPTION"
 #define Q_NAMES    "Locks belong to the file: they hold across hard links, rename() and the unlink() of every name."
 #define W_MANY     "XSH fcntl()"
-#define Q_MANY     "Hundreds of locks of one owner stay apart, F_GETLK reports each, and one unlock, a close() or the close of an OFD removes all of them."
+#define Q_MANY     "Hundreds of locks of one owner stay apart (ENOLCK at a system limit: WARN), F_GETLK reports each, and one unlock, a close() or the close of an OFD removes all of them."
 #define W_MODEL    "XSH fcntl() F_SETLK, F_OFD_SETLK, F_GETLK"
 #define Q_MODEL    "Random lock and unlock operations of two owners (process-owned and OFD-owned, -n) match a byte-range model, checked byte by byte with F_GETLK from both sides (-s repeats)."
 #define W_COUNTER  "XSH fcntl() F_SETLKW, F_OFD_SETLKW"
@@ -2829,11 +3016,11 @@ const struct test lock_tests[] = {
 	{ "lock.close_releases", t_lock_close_releases, 0, "XSH fcntl() DESCRIPTION", F("fcntl"),
 	  "All of a process's locks on a file are removed when it closes any fd of that file or terminates." },
 	{ "lock.split", t_lock_split, 0, "XSH fcntl() F_SETLK", F("fcntl"),
-	  "Unlocking part of a range splits it; locks upgrade/downgrade; l_len 0 extends to EOF and beyond." },
+	  "Unlocking part of a range splits it; locks upgrade/downgrade; l_len 0 extends to the largest possible file offset." },
 	{ "lock.setlkw", t_lock_setlkw, 0, "XSH fcntl() F_SETLKW [EINTR]", F("fcntl"),
 	  "F_SETLKW waits until the conflicting lock is released, and fails with EINTR when a signal interrupts it." },
 	{ "lock.ofd", t_lock_ofd, 0, "XSH fcntl() F_OFD_SETLK (Issue 8)", F("fcntl"),
-	  "OFD locks belong to the open file description: they conflict between fds of one process and F_OFD_GETLK reports l_pid -1." },
+	  "OFD locks are required on regular files and belong to the open file description: they conflict between fds of one process (EAGAIN) and F_OFD_GETLK reports l_pid -1." },
 	{ "lock.flock", t_lock_flock, T_LINUX, "flock(2)", "man2/flock.2.html",
 	  "flock locks belong to the open file description; dup()ed fds share them." },
 	BOTH_ENTRIES(range, 0, W_RANGE, F("fcntl"), Q_RANGE),
@@ -2854,11 +3041,11 @@ const struct test lock_tests[] = {
 	BOTH_ENTRIES(counters, 0, W_COUNTER, F("fcntl"), Q_COUNTER),
 	{ "lock.flock_rules", t_lock_flock_rules, T_LINUX, W_FLOCK, "man2/flock.2.html", Q_FLOCK },
 	{ "lock.errors", t_lock_errors, 0, "XSH fcntl() ERRORS", F("fcntl"),
-	  "EBADF for a lock type the access mode does not allow or a closed descriptor, EINVAL for a bad type, whence, command or a range before offset 0, EOVERFLOW past the largest offset." },
+	  "EBADF for a lock type the access mode does not allow or a closed descriptor, EINVAL for a bad type, whence, command or a range before offset 0, EOVERFLOW past the largest offset, for F_GETLK and the F_OFD_ commands too; l_pid is ignored on input." },
 	{ "lock.threads", t_lock_threads, 0, "XSH fcntl() DESCRIPTION", F("fcntl"),
 	  "Process-owned locks belong to the process, so its threads share them; OFD locks of two open file descriptions conflict between threads, and F_OFD_SETLKW in one waits for the other." },
-	{ "lock.ofd_refs", t_lock_ofd_refs, T_LINUX, "fcntl(2) open file description locks", "man2/fcntl.2.html",
-	  "An OFD or flock() lock lives as long as its open file description: a mapping or a descriptor in flight in a unix socket keeps it after close(), and the last reference removes it." },
+	{ "lock.ofd_refs", t_lock_ofd_refs, T_LINUX, "fcntl_locking(2) Open file description locks", "man2/fcntl_locking.2.html",
+	  "On Linux an OFD or flock() lock lives as long as its open file description: a mapping or a descriptor in flight in a unix socket keeps it after close() (a lock gone at the last close() is what POSIX requires for OFD locks: WARN); the last reference removes it." },
 };
 const int n_lock_tests = ARRAY_SIZE(lock_tests);
 
