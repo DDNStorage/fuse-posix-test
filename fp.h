@@ -195,7 +195,14 @@ int r_read_cmp(int rf, const unsigned char *model, size_t size, size_t cap, cons
 /* ------------------------------------------------------------ peer */
 
 int peer_connect(const char *spec, const char *rbin);
+/* node B: its kernel's boot id and the device of the directory it serves, from peer_hello() */
+struct peer_id {
+	uint64_t boot[2];
+	uint64_t dev;
+};
+extern struct peer_id g_peer_id;
 int peer_hello(char *info, size_t len);
+void boot_id(uint64_t id[2]);
 int peer_reset(void);
 void serve(int in, int out, const char *root) __attribute__((noreturn));
 int listen_serve(const char *spec, const char *root);

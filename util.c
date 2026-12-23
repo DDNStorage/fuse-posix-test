@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "fp.h"
+#include <ctype.h>
 
 const char *en(int e)
 {
@@ -401,6 +402,30 @@ long write_loop(int fd, off_t off, size_t len, long count, int byte)
 	}
 	free(b);
 	return count;
+}
+
+/* this kernel's boot id (one per boot, shared by all containers): zeros if unknown */
+void boot_id(uint64_t id[2])
+{
+	char b[64] = "", hex[33];
+	int n = 0;
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+	id[0] = id[1] = 0;
+	if (!f)
+		return;
+	if (!fgets(b, sizeof(b), f))
+		b[0] = 0;
+	fclose(f);
+	for (char *p = b; *p && n < 32; p++)
+		if (isxdigit((unsigned char)*p))
+			hex[n++] = *p;
+	hex[n] = 0;
+	if (n != 32)
+		return;
+	id[1] = strtoull(hex + 16, NULL, 16);
+	hex[16] = 0;
+	id[0] = strtoull(hex, NULL, 16);
 }
 
 /*

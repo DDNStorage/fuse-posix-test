@@ -38,7 +38,7 @@ char g_rdir[512];
 bool g_have_peer, g_peer_dead;
 
 static char g_base[PATH_MAX], g_relbase[64];
-static int g_keep, g_posix_only, g_color;
+static int g_keep, g_posix_only, g_color, g_same_mount;
 static const char *g_filter, *g_exclude;
 
 static const char *res_name[] = { "PASS", "FAIL", "WARN", "SKIP" };
@@ -300,6 +300,8 @@ static void usage(void)
 "              host:/path     another node, the peer runs over ssh\n"
 "              tcp:host:port  another node running 'fuse_posix --listen'\n"
 "  -S PATH   fuse_posix binary on the ssh peer (default: this binary's path)\n"
+"  --same-mount  allow a peer on this kernel and mount, which only checks\n"
+"            fuse_posix itself (refused otherwise)\n"
 "  -f LIST   run only tests whose name contains one of the comma separated words\n"
 "  -x LIST   skip tests whose name contains one of the words\n"
 "  -P        POSIX only: skip tests tagged [Linux]\n"
@@ -316,11 +318,43 @@ static void usage(void)
 	       NOBODY);
 }
 
+/*
+ * Node B must be another client: its own kernel, or at least its own mount
+ * (superblock, page cache, FUSE connection).  The same kernel and device
+ * means the same mount (-p DIR DIR, ssh to localhost, a bind mount), where
+ * every remote test passes without testing anything between clients.
+ */
+static int peer_same_mount(const char *real)
+{
+	uint64_t bid[2];
+	struct stat st;
+
+	boot_id(bid);
+	if (!bid[0] || bid[0] != g_peer_id.boot[0] || bid[1] != g_peer_id.boot[1] || stat(real, &st))
+		return 0;
+	if (st.st_dev != g_peer_id.dev) {
+		printf("           same kernel as node A, another mount (device %u:%u, node A %u:%u)\n",
+		       major(g_peer_id.dev), minor(g_peer_id.dev), major(st.st_dev), minor(st.st_dev));
+		return 0;
+	}
+	if (g_same_mount) {
+		printf("           same kernel and mount as node A (--same-mount): the remote tests share one\n"
+		       "           page cache and check fuse_posix itself, not the file system between clients\n");
+		return 0;
+	}
+	fflush(stdout);
+	fprintf(stderr, "fuse_posix: node B runs on this kernel and serves the same mount (device %u:%u): the remote tests would share one page cache and test nothing between clients.  Name a second mount or another node with -p, or add --same-mount to check fuse_posix itself\n",
+		major(st.st_dev), minor(st.st_dev));
+	rm_rf(g_base);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	static const struct option lo[] = {
 		{ "serve", required_argument, NULL, 1 },
 		{ "listen", required_argument, NULL, 2 },
+		{ "same-mount", no_argument, NULL, 3 },
 		{ "help", no_argument, NULL, 'h' },
 		{ 0 }
 	};
@@ -353,6 +387,7 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			return listen_serve(optarg, argv[optind]);
+		case 3: g_same_mount = 1; break;
 		case 'p': peer = optarg; break;
 		case 'S': rbin = optarg; break;
 		case 'f': g_filter = optarg; break;
@@ -432,6 +467,8 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		r_close(fd);
+		if (peer_same_mount(real))
+			return 2;
 	}
 	printf("  euid %u%s, page size %ld, timestamp delay %d ms, fsx ops %d, seed %u (-s to repeat)\n\n",
 	       geteuid(), geteuid() ? " (root-only tests skipped)" : "", g_ps, g_tsdelay_ms, g_fsx_ops, g_seed);

@@ -14,7 +14,7 @@
 #include <sys/prctl.h>
 
 #define RPC_MAGIC 0x46505031u
-#define RPC_VERSION 4		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 5		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -539,6 +539,8 @@ void serve(int in, int out, const char *root)
 		switch (q.op) {
 		case ROP_HELLO: {
 			struct statfs sf;
+			struct stat st;
+			uint64_t bid[2];
 			char h[256] = "";
 
 			ret = 1;
@@ -548,6 +550,11 @@ void serve(int in, int out, const char *root)
 			r.v[4] = RPC_VERSION;
 			if (!statfs(".", &sf))
 				r.v[3] = sf.f_type;
+			if (!stat(".", &st))
+				r.v[5] = st.st_dev;
+			boot_id(bid);
+			r.v[6] = bid[0];
+			r.v[7] = bid[1];
 			gethostname(h, sizeof(h) - 1);
 			NEED_OB(sizeof(h));
 			olen = strlen(h);
@@ -1209,6 +1216,8 @@ static void rpath(char *dst, const char *p)
 
 #define RQ(op_) struct rreq q; struct rrsp r; memset(&q, 0, sizeof(q)); q.op = (op_)
 
+struct peer_id g_peer_id;
+
 int peer_hello(char *info, size_t len)
 {
 	char host[256] = "";
@@ -1224,6 +1233,9 @@ int peer_hello(char *info, size_t len)
 			(long long)r.v[4], RPC_VERSION);
 		return -1;
 	}
+	g_peer_id.dev = r.v[5];
+	g_peer_id.boot[0] = r.v[6];
+	g_peer_id.boot[1] = r.v[7];
 	snprintf(info, len, "host %s, pid %lld, euid %lld, page size %lld, fs magic 0x%llx",
 		 host, (long long)r.v[0], (long long)r.v[1], (long long)r.v[2],
 		 (long long)r.v[3]);

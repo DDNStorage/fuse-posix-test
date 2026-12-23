@@ -19,6 +19,11 @@ second client: its own kernel, page cache and FUSE connection.
     # second mount on the same host
     ./fuse_posix -p /mnt/redfs2/scratch /mnt/redfs/scratch
 
+A peer on this kernel that serves the same mount (-p DIR DIR, ssh to
+localhost, a bind mount) is refused: it shares node A's page cache, so the
+remote tests would pass without testing anything between clients.
+--same-mount runs them anyway, which checks fuse_posix itself.
+
 Test groups, run in this order:
     remote.*       two nodes: data, size, names, attributes, fsx
     remote.lock_*, remote.flock*
@@ -136,4 +141,5 @@ Root runs the ownership and set-id tests; DAC tests then run as uid 65534,
 which needs allow_other on a FUSE mount.
 
 Exit status: 0 no FAIL, 1 at least one FAIL, 2 setup error (including a
-peer that does not see the marker file node A wrote).
+peer that does not see the marker file node A wrote, or that serves the
+same mount on this kernel).
