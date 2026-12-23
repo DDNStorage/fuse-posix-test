@@ -1064,45 +1064,68 @@ static int close_race(bool a_closes, int kind, int n)
 } while (0)
 
 /*
- * A failed check that does not stop the scenario: l_pid of an OFD-owned
- * lock.  FUSE cannot pass -1 through: with server-side locks F_GETLK maps
- * the server's pid through find_pid_ns() and F_OFD_GETLK reports -1 for
- * every lock (the caller's flag decides), so the rest still deserves a run.
+ * A failed check that does not stop the scenario: l_pid.  fuse: what FUSE
+ * cannot do with server-side locks.  The kernel maps the server's pid
+ * through find_pid_ns() for F_GETLK, which cannot give -1 for an OFD lock,
+ * and F_OFD_GETLK reports -1 for every lock: the caller's command decides
+ * (convert_fuse_file_lock(), locks_translate_pid()).  The file system
+ * cannot fix that, so on a FUSE mount it is a WARN; anywhere else a FAIL.
  */
-static char g_late[1024];
+static char g_late[1024], g_late_fuse[1024];
 
-static void __attribute__((format(printf, 1, 2))) late(const char *fmt, ...)
+static void __attribute__((format(printf, 2, 3))) late(bool fuse, const char *fmt, ...)
 {
-	size_t l = strlen(g_late);
+	char *b = fuse ? g_late_fuse : g_late;
+	size_t l = strlen(b);
 	va_list ap;
 
 	if (l > sizeof(g_late) - 64)
 		return;
 	if (l)
-		l += snprintf(g_late + l, sizeof(g_late) - l, "; ");
+		l += snprintf(b + l, sizeof(g_late) - l, "; ");
 	va_start(ap, fmt);
-	vsnprintf(g_late + l, sizeof(g_late) - l, fmt, ap);
+	vsnprintf(b + l, sizeof(g_late) - l, fmt, ap);
 	va_end(ap);
 }
 
-#define LATE(c, ...) do { if (!(c)) late(__VA_ARGS__); } while (0)
-#define PIDHINT " (with server-side locks FUSE cannot report -1 to F_GETLK, and F_OFD_GETLK reports -1 for every lock)"
+#define LATE(c, ...) do { if (!(c)) late(false, __VA_ARGS__); } while (0)
+#define LATE_FUSE(c, ...) do { if (!(c)) late(true, __VA_ARGS__); } while (0)
+#define FUSE_LIMIT "on FUSE l_pid cannot be right here, a kernel limit, not the file system's (F_GETLK cannot report -1, F_OFD_GETLK reports -1 for every lock): "
+
+/* the locks live on a FUSE mount: this node's, and node B's for remote.* */
+static bool on_fuse(void)
+{
+	struct statfs sf;
+
+	return !statfs(".", &sf) && sf.f_type == FP_FUSE_MAGIC && (g_local || g_peer_id.fstype == FP_FUSE_MAGIC);
+}
 
 static int finish(int r)
 {
 	char keep[sizeof(g_msg)];
 
-	if (!g_late[0] || r == R_SKIP)
+	if (r == R_SKIP || (!g_late[0] && !g_late_fuse[0]))
 		return r;
+	if (g_late_fuse[0] && !on_fuse()) {
+		late(false, "%s", g_late_fuse);
+		g_late_fuse[0] = 0;
+	}
 	if (r == R_FAIL) {
-		addmsg("also: %s", g_late);
+		if (g_late[0])
+			addmsg("also: %s", g_late);
+		if (g_late_fuse[0])
+			addmsg("also, " FUSE_LIMIT "%s", g_late_fuse);
 		return r;
 	}
 	snprintf(keep, sizeof(keep), "%s", g_msg);
-	setmsg("%s", g_late);
+	g_msg[0] = 0;
+	if (g_late[0])
+		addmsg("%s", g_late);
+	if (g_late_fuse[0])
+		addmsg(FUSE_LIMIT "%s", g_late_fuse);
 	if (keep[0])
 		addmsg("%s", keep);
-	return R_FAIL;
+	return g_late[0] ? R_FAIL : R_WARN;
 }
 
 static int as_local(int (*fn)(void))
@@ -1359,12 +1382,12 @@ static int sc_getlk(void)
 	CHECK(g.l_type == F_WRLCK && g.l_start == 300 && g.l_len == 10,
 	      "%s's F_GETLK at 305: %s %s, want %s's OFD write lock [300,310)",
 	      NB, tn(g.l_type), rg(g.l_start, g.l_len), NA);
-	LATE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1" PIDHINT, NB, g.l_pid, NA);
+	LATE_FUSE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1", NB, g.l_pid, NA);
 	TRY(r_lock(bro, RL_OFD_GETLK, F_WRLCK, 305, 1, &g));
 	CHECK(g.l_type == F_WRLCK && g.l_start == 300 && g.l_len == 10,
 	      "%s's F_OFD_GETLK at 305: %s %s, want %s's OFD write lock [300,310)",
 	      NB, tn(g.l_type), rg(g.l_start, g.l_len), NA);
-	LATE(g.l_pid == -1, "%s's F_OFD_GETLK reports l_pid %d for %s's OFD lock, want -1" PIDHINT, NB, g.l_pid, NA);
+	LATE(g.l_pid == -1, "%s's F_OFD_GETLK reports l_pid %d for %s's OFD lock, want -1", NB, g.l_pid, NA);
 	g = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 305, .l_len = 1 };
 	TRY(fcntl(fo, F_OFD_GETLK, &g));
 	CHECK(g.l_type == F_UNLCK, "F_OFD_GETLK through the open file description that holds the lock reports %s %s",
@@ -1373,7 +1396,7 @@ static int sc_getlk(void)
 	CHECK(g.l_type == F_WRLCK,
 	      "%s's F_GETLK through another descriptor at 305: %s, want its own OFD lock (an OFD lock blocks every process-owned lock, the caller's too)",
 	      NA, tn(g.l_type));
-	LATE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for its own OFD lock, want -1" PIDHINT, NA, g.l_pid);
+	LATE_FUSE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for its own OFD lock, want -1", NA, g.l_pid);
 
 	/* process B's OFD lock, and its process-owned lock seen through an OFD query */
 	bo = TRY(r_open("f", O_RDWR, 0));
@@ -1382,15 +1405,15 @@ static int sc_getlk(void)
 	CHECK(g.l_type == F_WRLCK && g.l_start == 500 && g.l_len == 10,
 	      "%s's F_GETLK at 505: %s %s, want %s's OFD write lock [500,510)",
 	      NA, tn(g.l_type), rg(g.l_start, g.l_len), NB);
-	LATE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1" PIDHINT, NA, g.l_pid, NB);
+	LATE_FUSE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1", NA, g.l_pid, NB);
 	TRY(r_lock(bo, RL_SETLK, F_RDLCK, 700, 10, NULL));
 	g = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 705, .l_len = 1 };
 	TRY(fcntl(fo, F_OFD_GETLK, &g));
 	CHECK(g.l_type == F_RDLCK && g.l_start == 700 && g.l_len == 10,
 	      "%s's F_OFD_GETLK at 705: %s %s, want %s's read lock [700,710)", NA, tn(g.l_type),
 	      rg(g.l_start, g.l_len), NB);
-	if (g_local)
-		LATE(g.l_pid == bp, "%s's F_OFD_GETLK reports l_pid %d for %s's process-owned lock, want %d (on FUSE with server-side locks F_OFD_GETLK reports -1 for every lock)",
+	if (g_local && g.l_pid != bp)
+		late(g.l_pid == -1, "%s's F_OFD_GETLK reports l_pid %d for %s's process-owned lock, want %d",
 		     NA, g.l_pid, NB, bp);
 	return R_PASS;
 }
@@ -2170,8 +2193,8 @@ static int sc_many(void)
 		      "%s's F_GETLK on %s among %d OFD locks of %s: %s %s, want the OFD write lock %s",
 		      NB, rg(i * 20, 20), n, NA, tn(g.l_type), rg(g.l_start, g.l_len), rg(i * 20, 10));
 		if (!k)
-			LATE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1" PIDHINT,
-			     NB, g.l_pid, NA);
+			LATE_FUSE(g.l_pid == -1, "%s's F_GETLK reports l_pid %d for %s's OFD lock, want -1",
+				  NB, g.l_pid, NA);
 	}
 	close(fo);
 	TRY(r_lock(bf, RL_GETLK, F_WRLCK, 0, 0, &g));
@@ -2249,10 +2272,11 @@ static int m_verify(struct model *m)
 				       m->st[o][MU] ? tn(m_type(m->st[o][MU])) : "not locked");
 			if (!m->pid_noted && g.l_pid != (m->ofd[o] ? -1 : m->pid[o]) && (m->ofd[o] || g_local)) {
 				m->pid_noted = true;
-				late("%s's %s at %lld reports l_pid %d for the other owner's %s lock, want %d%s", who,
+				/* FUSE: F_GETLK of an OFD lock, F_OFD_GETLK's -1 for a process-owned one */
+				late((m->ofd[o] && !m->ofd[side]) || (!m->ofd[o] && m->ofd[side] && g.l_pid == -1),
+				     "%s's %s at %lld reports l_pid %d for the other owner's %s lock, want %d", who,
 				     m->ofd[side] ? "F_OFD_GETLK" : "F_GETLK", (long long)s, g.l_pid,
-				     m->ofd[o] ? "OFD" : "process-owned", m->ofd[o] ? -1 : m->pid[o],
-				     m->ofd[o] || m->ofd[side] ? PIDHINT : "");
+				     m->ofd[o] ? "OFD" : "process-owned", m->ofd[o] ? -1 : m->pid[o]);
 			}
 		}
 	}
