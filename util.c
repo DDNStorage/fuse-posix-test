@@ -770,12 +770,17 @@ long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn)
 
 	*torn = 0;
 	while (now_s() < end) {
-		if (pread_full(fd, b, len, off) != (ssize_t)len) {
+		/* one call: a mix across two pread() calls is no violation */
+		ssize_t k = pread(fd, b, len, off);
+
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k < 0) {
 			free(b);
-			return -EIO;
+			return -errno;
 		}
 		n++;
-		if (first_not(b, b[0], len) >= 0)
+		if (k == (ssize_t)len && first_not(b, b[0], len) >= 0)
 			(*torn)++;
 	}
 	free(b);

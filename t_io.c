@@ -232,9 +232,13 @@ static int t_io_posix_aio(void)
 	      "read() after lio_listio(LIO_WAIT) does not show both writes");
 
 	aio_set(&f, fd, NULL, 0, 0, 0);
-	TRY(aio_fsync(O_SYNC, &f));
-	e = aio_wait(&f);
-	CHECK(e == 0 && aio_return(&f) == 0, "aio_fsync: %s", en(e));
+	if (aio_fsync(O_SYNC, &f)) {	/* [FSC] is an option */
+		CHECK(errno == EINVAL, "aio_fsync: %s", en(errno));
+		SOFT("aio_fsync(O_SYNC): EINVAL (no File Synchronization support for this file)");
+	} else {
+		e = aio_wait(&f);
+		CHECK(e == 0 && aio_return(&f) == 0, "aio_fsync: %s", en(e));
+	}
 	k = aio_cancel(fd, &w1);
 	CHECK(k == AIO_ALLDONE, "aio_cancel of a completed request returned %zd, want AIO_ALLDONE", k);
 
@@ -256,7 +260,7 @@ static int t_io_posix_aio(void)
 	} else {
 		CHECK(errno == EBADF, "aio_write on a read-only fd: %s, want EBADF", en(errno));
 	}
-	return R_PASS;
+	DONE();
 }
 
 /* ------------------------------------------------------------ copy_file_range */
@@ -727,7 +731,8 @@ static int t_stat_statx(void)
 		      "btime changed after a write and chmod (%lld.%09u -> %lld.%09u)",
 		      (long long)b0.stx_btime.tv_sec, b0.stx_btime.tv_nsec,
 		      (long long)sx2.stx_btime.tv_sec, sx2.stx_btime.tv_nsec);
-		CHECK(b0.stx_btime.tv_sec <= b0.stx_mtime.tv_sec, "btime is after mtime");
+		if (b0.stx_btime.tv_sec > b0.stx_mtime.tv_sec)
+			SOFT("btime is after mtime (statx(2) promises no order; a server clock may set btime)");
 	} else {
 		addmsg("no btime");
 	}
@@ -1558,7 +1563,8 @@ const struct test io_tests[] = {
 	  "missing file fail as specified." },
 	{ "exec.rewrite", t_exec_rewrite, 0, "XSH exec", F("exec"),
 	  "exec runs the current content of a program file that was rewritten in place." },
-	{ "exec.etxtbsy", t_exec_etxtbsy, T_LINUX, "XSH open(), truncate(), exec [ETXTBSY]", F("open"),
+	{ "exec.etxtbsy", t_exec_etxtbsy, T_LINUX, "open(2), truncate(2), execve(2) ETXTBSY (XSH open(), exec: may fail)",
+	  "man2/open.2.html",
 	  "A running program cannot be opened for writing or truncated, and a file open for writing cannot be "
 	  "executed (ETXTBSY: optional in POSIX, done by Linux)." },
 };
@@ -1587,7 +1593,8 @@ const struct test remote_io_tests[] = {
 	  "btime and ino agree between the nodes." },
 	{ "remote.exec_rewrite", t_remote_exec_rewrite, T_REMOTE, "XSH exec", F("exec"),
 	  "Each node runs the current content of a program the other node rewrote in place (no stale cached text)." },
-	{ "remote.exec_etxtbsy", t_remote_exec_etxtbsy, T_REMOTE | T_LINUX, "XSH open() [ETXTBSY]", F("open"),
+	{ "remote.exec_etxtbsy", t_remote_exec_etxtbsy, T_REMOTE | T_LINUX, "open(2) ETXTBSY (XSH open(): may fail)",
+	  "man2/open.2.html",
 	  "Whether a program running on one node can be opened for writing on the other; POSIX allows it, a WARN "
 	  "means there is no ETXTBSY across nodes." },
 };

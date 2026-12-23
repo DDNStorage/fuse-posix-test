@@ -4,7 +4,8 @@
  * own mount of the same directory.  Every call on B returns before the next
  * call on A starts (unless a test runs both sides concurrently), so POSIX
  * gives one answer: the one a single system would give.  A distributed fs
- * must make the second node see the first node's completed operation.
+ * must make the second node see the first node's completed operation: XBD
+ * 4.11 File System Cache applies every file requirement to a cache too.
  */
 #include "fp.h"
 
@@ -532,7 +533,8 @@ static int t_remote_read_torn(void)
 	reads = r_wait(seq, v);
 	CHECK(reads > 0, "node B read loop: %s", en(errno));
 	if (v[0])
-		SOFT("%lld of %ld reads on node B saw a mix of two of node A's %ld writes", (long long)v[0], reads, writes);
+		SOFT("%lld of %ld reads on node B returned parts of two of node A's %ld writes of %zu bytes: XSH 2.9.7 requires read() and write() to be atomic with respect to each other (local ext4 and tmpfs tear too)",
+		     (long long)v[0], reads, writes, len);
 	DONE();
 }
 
@@ -1362,6 +1364,8 @@ static int t_remote_record_locks(void)
 	r = record_locks(1, "OFD");
 	if (r == R_FAIL)
 		return r;
+	if (r == R_SKIP)
+		SOFT("OFD-owned locks (POSIX.1-2024) not supported: only process-owned locks were tested (lock.ofd fails this)");
 	DONE();
 }
 
@@ -1632,8 +1636,8 @@ static int rmdir_cwd(void *arg)
 	TRY(chdir("c"));
 	if (r_rmdir("c")) {	/* g_rdir is the test directory: "c" is the same one */
 		CHECK(errno == EBUSY, "node B rmdir of node A's working directory: %s", en(errno));
-		addmsg("node B's rmdir of node A's working directory failed with EBUSY (allowed)");
-		return R_PASS;
+		SOFT("node B's rmdir of node A's working directory failed with EBUSY (allowed: unspecified); a removed working directory was not tested");
+		DONE();
 	}
 	d = opendir(".");
 	CHECK(d, "opendir of node A's working directory, which node B removed: %s", en(errno));
@@ -1657,7 +1661,7 @@ static int t_remote_rmdir_open(void)
 		CHECK(errno == EBUSY, "node A rmdir of the empty directory node B holds open: %s", en(errno));
 		SOFT("node A's rmdir of the directory node B holds open failed with EBUSY (allowed)");
 		r_closedir(id);
-		DONE();
+		goto held_by_a;
 	}
 	k = r_dir_creat(id, "new");
 	CHECK(k < 0, "node B created an entry in the directory node A removed (rmdir: no new entries may be created)");
@@ -1672,6 +1676,7 @@ static int t_remote_rmdir_open(void)
 	EXPECT_ERR(stat("d", &st), ENOENT);
 
 	/* node A holds it open, node B removes it */
+held_by_a:
 	TRY(mkdir("e", 0755));
 	ld = opendir("e");
 	CHECK(ld, "opendir: %s", en(errno));
@@ -1796,11 +1801,11 @@ out:
 const struct test remote_tests[] = {
 	{ "remote.sanity", t_remote_sanity, T_REMOTE, "XSH open(), write(), read()", F("open"),
 	  "A file created and written on one node can be opened and read on the other." },
-	{ "remote.write_read", t_remote_write_read, T_REMOTE, "XSH write() DESCRIPTION", F("write"),
+	{ "remote.write_read", t_remote_write_read, T_REMOTE, "XSH write() DESCRIPTION; XBD File System Cache", F("write"),
 	  "After write() returns, a read from any node returns the new data; no close or fsync needed." },
-	{ "remote.cached_overwrite", t_remote_cached_overwrite, T_REMOTE, "XSH write() DESCRIPTION", F("write"),
+	{ "remote.cached_overwrite", t_remote_cached_overwrite, T_REMOTE, "XSH write() DESCRIPTION; XBD File System Cache", F("write"),
 	  "A node that cached the file sees each small overwrite done on the other node as soon as it returned." },
-	{ "remote.same_page_pingpong", t_remote_same_page_pingpong, T_REMOTE, "XSH write() DESCRIPTION", F("write"),
+	{ "remote.same_page_pingpong", t_remote_same_page_pingpong, T_REMOTE, "XSH write() DESCRIPTION; XBD File System Cache", F("write"),
 	  "Both nodes write different bytes of one page in turn; neither loses the other's bytes (no stale page merge)." },
 	{ "remote.extend_size", t_remote_extend_size, T_REMOTE, "XSH write(), fstat(); XBD <sys/stat.h> st_size", F("write"),
 	  "Once a write past EOF returned on one node, st_size and reads on the other node reflect the new size." },
@@ -1808,7 +1813,7 @@ const struct test remote_tests[] = {
 	  "A truncate on one node is seen by the other at once: no data past the new EOF, zeros after re-extension." },
 	{ "remote.truncate_mmap", t_remote_truncate_mmap, T_REMOTE, "XSH mmap() [SIGBUS], ftruncate()", F("mmap"),
 	  "After a remote truncate, pages beyond EOF in an existing mapping raise SIGBUS and the EOF page tail is zero." },
-	{ "remote.truncate_vs_dirty", t_remote_truncate_vs_dirty, T_REMOTE, "XSH ftruncate(), write()", F("ftruncate"),
+	{ "remote.truncate_vs_dirty", t_remote_truncate_vs_dirty, T_REMOTE, "XSH ftruncate(), write(); XBD File System Cache", F("ftruncate"),
 	  "A write that returned before a truncate on the other node never reappears (no late writeback of dirty pages)." },
 	{ "remote.write_after_truncate", t_remote_write_after_truncate, T_REMOTE, "XSH ftruncate(), write()", F("ftruncate"),
 	  "After a truncate on one node, a write past EOF on the other leaves the gap zero on both nodes." },
@@ -1818,13 +1823,13 @@ const struct test remote_tests[] = {
 	  "Alternating O_APPEND writes from two nodes each land at the then current end of file." },
 	{ "remote.append_concurrent", t_remote_append_concurrent, T_REMOTE, "XSH write() O_APPEND", F("write"),
 	  "Concurrent O_APPEND writers on two nodes never overwrite or tear each other's records." },
-	{ "remote.block_interleave", t_remote_block_interleave, T_REMOTE, "XSH write(); XSH 2.9.7", F("write"),
+	{ "remote.block_interleave", t_remote_block_interleave, T_REMOTE, "XSH write(); XSH 2.9.7; XBD File System Cache", F("write"),
 	  "Concurrent writes from two nodes to interleaved sub-page and page blocks: every block holds its writer's last data." },
 	{ "remote.same_range_concurrent", t_remote_same_range_concurrent, T_REMOTE, "XSH 2.9.7 Thread Interactions with File Operations", XSH2,
 	  "Writes are atomic: two nodes writing one range concurrently leave one writer's data, not a mix." },
 	{ "remote.read_torn", t_remote_read_torn, T_REMOTE, "XSH 2.9.7 Thread Interactions with File Operations", XSH2,
 	  "A read on one node never returns parts of two different writes done on the other node." },
-	{ "remote.create_visible", t_remote_create_visible, T_REMOTE, "XSH open() O_CREAT, mkdir(), readdir()", F("open"),
+	{ "remote.create_visible", t_remote_create_visible, T_REMOTE, "XSH open() O_CREAT, mkdir(), readdir(); XBD File System Cache, Directory Operations", F("open"),
 	  "A name created on one node is found at once on the other, even right after a failed lookup there." },
 	{ "remote.unlink_visible", t_remote_unlink_visible, T_REMOTE, "XSH unlink()", F("unlink"),
 	  "A name removed on one node is gone on the other; a recreated name refers to the new file." },
@@ -1836,19 +1841,19 @@ const struct test remote_tests[] = {
 	  "While one node renames files over a target, the target stays visible to the other node: opens never fail with ENOENT." },
 	{ "remote.dir_ops", t_remote_dir_ops, T_REMOTE, "XSH mkdir(), rmdir()", F("rmdir"),
 	  "rmdir on one node fails while the other node's file is in the directory and works once it is gone." },
-	{ "remote.readdir_coherence", t_remote_readdir_coherence, T_REMOTE, "XSH readdir(), opendir()", F("readdir"),
+	{ "remote.readdir_coherence", t_remote_readdir_coherence, T_REMOTE, "XSH readdir(), opendir(); XBD File System Cache, Directory Operations", F("readdir"),
 	  "A directory opened after changes on the other node lists exactly the current entries." },
-	{ "remote.excl_race", t_remote_excl_race, T_REMOTE, "XSH open() O_EXCL, mkdir() [EEXIST]", F("open"),
+	{ "remote.excl_race", t_remote_excl_race, T_REMOTE, "XSH open() O_EXCL, mkdir() [EEXIST]; XBD Directory Operations", F("open"),
 	  "O_CREAT|O_EXCL and mkdir are atomic: when both nodes race for one name exactly one wins." },
 	{ "remote.link_count", t_remote_link_count, T_REMOTE, "XSH link(), unlink(), fstat()", F("link"),
 	  "st_nlink changes on one node are seen by stat and fstat on the other." },
 	{ "remote.symlink_visible", t_remote_symlink_visible, T_REMOTE, "XSH symlink(), readlink()", F("readlink"),
 	  "Symlinks created or replaced on one node read back correctly on the other." },
 	{ "remote.ino_consistent", t_remote_ino_consistent, T_REMOTE, "XBD <sys/stat.h> st_ino", "basedefs/sys_stat.h.html",
-	  "The same file has the same st_ino and type on both nodes." },
+	  "The same file has the same type on both nodes; a different st_ino is a WARN (file identity is st_dev with st_ino, per system)." },
 	{ "remote.attr_visible", t_remote_attr_visible, T_REMOTE, "XSH chmod(), chown(), utimensat()", F("chmod"),
 	  "Mode, owner and times set on one node are seen exactly on the other." },
-	{ "remote.mtime_coherence", t_remote_mtime_coherence, T_REMOTE, "XSH write(); XBD File Times Update", "basedefs/V1_chap04.html",
+	{ "remote.mtime_coherence", t_remote_mtime_coherence, T_REMOTE, "XSH write(); XBD File System Cache, File Times Update", "basedefs/V1_chap04.html",
 	  "A write on one node marks st_mtime/st_ctime as seen from the other; both nodes report the same times." },
 	{ "remote.xattr_visible", t_remote_xattr_visible, T_REMOTE | T_LINUX, "xattr(7)", "man7/xattr.7.html",
 	  "Extended attributes set, changed or removed on one node are seen on the other." },
@@ -1862,9 +1867,9 @@ const struct test remote_tests[] = {
 	  "O_DIRECT on one node and buffered I/O on the other see each other's data." },
 	{ "remote.fsx", t_remote_fsx, T_REMOTE, "XSH read(), write(), ftruncate(), mmap(), msync()", F("write"),
 	  "Random operations, each on a random node, always match one model of the file." },
-	{ "remote.extend_concurrent", t_remote_extend_concurrent, T_REMOTE, "XSH write() DESCRIPTION", F("write"),
+	{ "remote.extend_concurrent", t_remote_extend_concurrent, T_REMOTE, "XSH write() DESCRIPTION, read(); XSH 2.9.7", F("write"),
 	  "Both nodes write past the end of file at once without O_APPEND: the size ends at the last byte either wrote and no record is lost." },
-	{ "remote.record_locks", t_remote_record_locks, T_REMOTE, "XSH fcntl() F_SETLKW, write()", F("fcntl"),
+	{ "remote.record_locks", t_remote_record_locks, T_REMOTE, "XSH write() DESCRIPTION; XBD File System Cache; fcntl() F_SETLKW, F_OFD_SETLKW", F("write"),
 	  "Each node locks and rewrites only its own record of one page; neither ever finds a stale copy of its record (process-owned and OFD locks)." },
 	{ "remote.seek_data", t_remote_seek_data, T_REMOTE, "XSH lseek() SEEK_DATA, SEEK_HOLE [ENXIO]", F("lseek"),
 	  "SEEK_DATA never skips and SEEK_HOLE never lands in data the other node wrote, also after more writes and a truncate; at the size both fail with ENXIO." },
