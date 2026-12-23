@@ -230,6 +230,22 @@ static int ht_compare(const char *via, int pass, const unsigned char *b, ssize_t
 
 enum { HT_PLAIN, HT_STATX, HT_R_STATX, HT_R_WRITE, HT_DIO };
 
+/*
+ * HT_R_WRITE: node B pwrite()s 512 bytes of 'b' at len over and over, and
+ * each pass truncates the file first.  Whether node B wrote again after the
+ * truncate is up to timing, so either order is right: the model takes what
+ * a read found there, all zeros or all 'b'.  A mix stays 'b' and fails.
+ */
+static bool ht_rwrite_model(unsigned char *m, const unsigned char *b, ssize_t k, size_t len)
+{
+	bool zero = k >= (ssize_t)(len + 512);
+
+	for (size_t i = 0; zero && i < 512; i++)
+		zero = !b[len + i];
+	memset(m + len, zero ? 0 : 'b', 512);
+	return !zero;
+}
+
 static int ht_run(int mode)
 {
 	static const char *load[] = {
@@ -245,7 +261,7 @@ static int ht_run(int mode)
 	struct ht t[8];
 	pthread_t th[8];
 	long loops = -1, seq = -1, ops = 0;
-	int fd, wfd, rf = -1, pfd = -1, fails = 0;
+	int fd, wfd, rf = -1, pfd = -1, fails = 0, met = 0;
 	pid_t child = -1;
 	ssize_t k;
 
@@ -277,8 +293,12 @@ static int ht_run(int mode)
 		seq = mode == HT_R_STATX ? r_race_loop_send(RL_STATX, -1, "f", "stop", 0, 0, 0, g_timeout * 800L)
 					 : r_race_loop_send(RL_PWRITE, rf, NULL, "stop", len, 512, 'b', g_timeout * 800L);
 		CHECK(seq >= 0, "node B loop: %s", en(errno));
+		if (!r_note_wait(seq, NOTE_RUNNING, 5000))
+			SOFT("node B did not report within 5 s that its loop runs");
 	}
-	for (pass = 0; pass == 0 || (now_s() - t0 < budget && pass < 200); pass++) {
+	/* HT_R_WRITE goes on until node B's bytes landed in a pass (met): the race took place */
+	for (pass = 0; pass == 0 || (now_s() - t0 < budget && (pass < 200 || (mode == HT_R_WRITE && !met)));
+	     pass++) {
 		if (pass) {
 			TRY(ftruncate(fd, 0));		/* a fresh hole for each pass, as holetest */
 			TRY(ftruncate(fd, flen));
@@ -297,15 +317,18 @@ static int ht_run(int mode)
 			CHECK(!t[i].why[0], "pass %d: %s (under %s)", pass, t[i].why, load[mode]);
 		TRY(msync(map, len, MS_SYNC));
 		TRY(fsync(fd));
-		if (mode == HT_R_WRITE)
-			memset(m + len, 'b', 512);
 		k = pread_full(fd, rb, flen + ps, 0);
-		if (ht_compare("read()", pass, rb, k, m, flen, ps, np, nt))
+		if (mode == HT_R_WRITE)
+			met += ht_rwrite_model(m, rb, k, len);
+		if (ht_compare("read()", pass, rb, k, m, flen, ps, np, nt)) {
 			fails++;
-		else if ((k = dio_read_all("f", rb, flen + ps)) != -2 &&
-			 ht_compare("O_DIRECT read (the server's copy)", pass, rb, k, m, flen, ps, np, nt))
-			fails++;
-		else if (map_check("the mapping", map, m, len))
+		} else if ((k = dio_read_all("f", rb, flen + ps)) != -2) {
+			if (mode == HT_R_WRITE)
+				ht_rwrite_model(m, rb, k, len);
+			if (ht_compare("O_DIRECT read (the server's copy)", pass, rb, k, m, flen, ps, np, nt))
+				fails++;
+		}
+		if (!fails && map_check("the mapping", map, m, len))
 			fails++;
 		if (fails)
 			break;
@@ -326,13 +349,24 @@ static int ht_run(int mode)
 	}
 	if (rf >= 0) {
 		k = r_pread_full(rf, rb, flen + ps, 0);
+		if (mode == HT_R_WRITE)
+			ht_rwrite_model(m, rb, k, len);
 		if (ht_compare("node B read() of the last pass", pass - 1, rb, k, m, flen, ps, np, nt))
 			return R_FAIL;
+	}
+	if (mode == HT_R_WRITE && !met)
+		SOFT("node B's writes never landed during a pass, so they never raced with node A's");
+	if (mode == HT_R_WRITE) {
+		/* the passes also accept zeros there: one write of node B after its loop must show */
+		memset(rb, 'c', 512);
+		CHECK(r_pwrite(rf, rb, 512, len) == 512, "node B pwrite: %s", en(errno));
+		CHECK(pread_full(fd, rb, 512, len) == 512 && first_not(rb, 'c', 512) < 0,
+		      "node A does not read the 512 bytes node B wrote at offset %zu after its loop", len);
 	}
 	addmsg("%ld pwrite()s and stores by %d threads into %d shared pages in %d passes (%.0f s) under %s", ops, nt,
 	       np, pass, now_s() - t0, load[mode]);
 	if (loops >= 0)
-		addmsg(", %ld loop calls", loops);
+		addmsg("%ld loop calls", loops);
 	munmap(map, len);
 	return R_PASS;
 }

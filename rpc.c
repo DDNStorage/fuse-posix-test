@@ -936,6 +936,7 @@ void serve(int in, int out, const char *root)
 			break;
 		}
 		case ROP_RACE_LOOP:
+			s_note(NOTE_RUNNING);
 			ret = race_loop(q.a[0], q.a[1], q.p1, q.p2, q.a[2], q.a[3], q.a[4], q.a[5]);
 			break;
 		default:
