@@ -145,6 +145,11 @@ Results:
 FAIL and WARN print the requirement and the POSIX (or man7 for [Linux]
 tests) URL.  -l lists every test with its reference, -v prints them always.
 
+A defect is graded FAIL once, in the test written for it.  Where a long test
+meets it on the way, it WARNs with a pointer and goes on: remote.mmap_long_lived
+WARNs about a missing SIGBUS beyond EOF after the other node shrank the file,
+which remote.truncate_mmap FAILs.
+
 Useful options:
     -f remote,mmap    run only tests whose name contains a word
     -x fsx            skip tests
