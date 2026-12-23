@@ -2233,7 +2233,7 @@ const struct test local_tests[] = {
 	  "After write() returns, every read of those bytes, through any fd and process, returns the new data." },
 	{ "rw.append_atomic", t_rw_append_atomic, 0, "XSH write() O_APPEND", F("write"),
 	  "No intervening file modification between setting the offset to EOF and the write: concurrent appends never overwrite." },
-	{ "rw.atomic_overlap", t_rw_atomic_overlap, 0, "XSH 2.9.7 Thread Interactions with Regular File Operations", XSH2,
+	{ "rw.atomic_overlap", t_rw_atomic_overlap, 0, "XSH 2.9.7 Thread Interactions with File Operations", XSH2,
 	  "read() and write() on regular files are atomic with respect to each other: no read sees half of a write." },
 	{ "rw.vectored", t_rw_vectored, 0, "XSH writev(), readv()", F("writev"),
 	  "writev gathers and readv scatters buffers in array order." },
