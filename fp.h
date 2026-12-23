@@ -39,6 +39,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <pthread.h>
 
 /* POSIX.1-2024, IEEE Std 1003.1-2024, The Open Group Base Specifications Issue 8 */
 #define POSIX_URL "https://pubs.opengroup.org/onlinepubs/9799919799/"
@@ -158,6 +159,29 @@ int lk_get(int fd, short type, off_t start, off_t len, struct flock *out);
 int ofd(int fd, int cmd, short type, off_t start, off_t len);
 /* every blocking lock call is interrupted by a signal after this: a lost wakeup never hangs */
 #define SAFE_MS 15000
+/* how long a blocking lock call may take to fall asleep before the barrier counts as unproven */
+#define ASLEEP_MS 5000
+
+/*
+ * Whether a waiter is really waiting: thread tid of this process sleeps
+ * inside fcntl() or flock() (from /proc/self/task/TID/syscall; where that
+ * is missing, sleeping for 20 ms in a row).  wait_asleep(): 1 asleep, 0 not
+ * within ms.  asleep_start() runs fn(arg) from a watcher thread once the
+ * calling thread falls asleep in such a call; asleep_stop() ends the watcher
+ * (fn has returned, or never runs).  The watcher blocks every signal, so
+ * signals meant to interrupt the call still reach the caller.
+ */
+struct asleep_watch {
+	pthread_t th;
+	pid_t tid;
+	bool started;
+	volatile int stop;
+	void (*fn)(void *);
+	void *arg;
+};
+int wait_asleep(pid_t tid, int ms);
+void asleep_start(struct asleep_watch *w, void (*fn)(void *), void *arg);
+void asleep_stop(struct asleep_watch *w);
 void intr_arm(int ms, int restart_ms);
 void intr_disarm(void);
 extern volatile sig_atomic_t g_intr_hits;
@@ -202,11 +226,13 @@ struct peer_id {
 };
 extern struct peer_id g_peer_id;
 int peer_hello(char *info, size_t len);
+/* notes node B sends about a request before its reply, see r_note_wait() */
+enum { NOTE_ASLEEP = 1, NOTE_RUNNING };
+int r_note_wait(long seq, int what, int ms);
 void boot_id(uint64_t id[2]);
 int peer_reset(void);
 void serve(int in, int out, const char *root) __attribute__((noreturn));
 int listen_serve(const char *spec, const char *root);
-bool rready(void);
 
 /* r_*: the same call executed by the peer on g_rdir/<path>; -1 + errno */
 int r_open(const char *p, int flags, mode_t mode);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "fp.h"
 #include <ctype.h>
+#include <sys/syscall.h>
 
 const char *en(int e)
 {
@@ -402,6 +403,103 @@ long write_loop(int fd, off_t off, size_t len, long count, int byte)
 	}
 	free(b);
 	return count;
+}
+
+/* 1: thread tid sleeps inside fcntl() or flock(); 0: not now; -1: /proc cannot tell */
+static int lock_asleep(pid_t tid)
+{
+	char p[64], b[256];
+	ssize_t n;
+	long nr;
+	int fd;
+
+	snprintf(p, sizeof(p), "/proc/self/task/%d/syscall", tid);
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	b[n] = 0;
+	if (!isdigit((unsigned char)b[0]))	/* "running", or -1: blocked outside a syscall */
+		return 0;
+	nr = strtol(b, NULL, 10);
+	return nr == SYS_fcntl || nr == SYS_flock;
+}
+
+/* thread tid is in state S or D */
+static bool sleeping(pid_t tid)
+{
+	char p[64], b[512], *c;
+	ssize_t n;
+	int fd;
+
+	snprintf(p, sizeof(p), "/proc/self/task/%d/stat", tid);
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	b[n] = 0;
+	c = strrchr(b, ')');
+	return c && (c[2] == 'S' || c[2] == 'D');
+}
+
+static int wait_asleep_until(pid_t tid, int ms, volatile int *stop)
+{
+	double end = now_s() + ms / 1000.0;
+	int seen = 0;
+
+	while (!(stop && *stop) && now_s() < end) {
+		int k = lock_asleep(tid);
+
+		if (k < 0)
+			k = (seen = sleeping(tid) ? seen + 1 : 0) >= 20;
+		if (k > 0)
+			return 1;
+		usleep(1000);
+	}
+	return 0;
+}
+
+int wait_asleep(pid_t tid, int ms)
+{
+	return wait_asleep_until(tid, ms, NULL);
+}
+
+static void *asleep_thread(void *p)
+{
+	struct asleep_watch *w = p;
+
+	if (wait_asleep_until(w->tid, SAFE_MS, &w->stop))
+		w->fn(w->arg);
+	return NULL;
+}
+
+void asleep_start(struct asleep_watch *w, void (*fn)(void *), void *arg)
+{
+	sigset_t all, old;
+
+	w->tid = gettid();
+	w->stop = 0;
+	w->fn = fn;
+	w->arg = arg;
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, &old);	/* inherited: signals stay with the caller */
+	w->started = !pthread_create(&w->th, NULL, asleep_thread, w);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+void asleep_stop(struct asleep_watch *w)
+{
+	if (!w->started)
+		return;
+	w->stop = 1;
+	pthread_join(w->th, NULL);
+	w->started = false;
 }
 
 /* this kernel's boot id (one per boot, shared by all containers): zeros if unknown */

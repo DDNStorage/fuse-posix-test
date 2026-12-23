@@ -118,6 +118,14 @@ Locks (t_lock.c):
     Blocking calls on node B end after 15 s by a signal at the latest; a
     FUSE server that ignores FUSE_INTERRUPT fails the test instead.
 
+    A waiter counts as waiting once it is seen asleep inside fcntl() or
+    flock() (/proc/self/task/TID/syscall: node B sends a note before its
+    reply) and has not returned 0.3 s later; only then does the holder
+    release.  Without that within 5 s the check rests on a timeout only:
+    WARN.  On FUSE this proves the request reached the kernel's wait for
+    the server, not that the server queued the waiter.  After a release
+    that frees nothing it waits for, a waiter must still wait 1 s later.
+
 Results:
     PASS  conforms
     FAIL  violates the cited requirement

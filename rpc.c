@@ -14,7 +14,8 @@
 #include <sys/prctl.h>
 
 #define RPC_MAGIC 0x46505031u
-#define RPC_VERSION 5		/* bump when ops change: both nodes must match */
+#define RPC_NOTE 0x4650504eu	/* a note about a request (v[0]: NOTE_*) before its reply */
+#define RPC_VERSION 6		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -258,10 +259,11 @@ static bool s_relay(int i, int out)
 	struct sub *s = &s_sub[i];
 	struct rrsp r;
 
-	if (xread_full(s->from, &r, sizeof(r)) || r.magic != RPC_MAGIC || r.len > RPC_MAXDATA ||
-	    !grow(&b, &cap, r.len ? r.len : 1) || (r.len && xread_full(s->from, b, r.len)))
+	if (xread_full(s->from, &r, sizeof(r)) || (r.magic != RPC_MAGIC && r.magic != RPC_NOTE) ||
+	    r.len > RPC_MAXDATA || !grow(&b, &cap, r.len ? r.len : 1) || (r.len && xread_full(s->from, b, r.len)))
 		return false;
-	s_pend_del(s, r.seq);
+	if (r.magic == RPC_MAGIC)
+		s_pend_del(s, r.seq);
 	if (xwrite_full(out, &r, sizeof(r)) || (r.len && xwrite_full(out, b, r.len)))
 		_exit(0);
 	return true;
@@ -451,6 +453,30 @@ static bool path_ok(const char *p)
 }
 
 /* run path --probe code ms; exit status, 128 + signal, or -1 with errno */
+/* the request being served, for s_note() */
+static int s_out = -1;
+static uint32_t s_seq;
+
+/*
+ * Tell node A something about the request being served before its reply:
+ * from the main thread, or from a watcher thread while the main thread is
+ * blocked in a call (asleep_stop() joins it before the reply is written).
+ */
+static void s_note(int what)
+{
+	struct rrsp n = { .magic = RPC_NOTE, .seq = s_seq };
+
+	n.v[0] = what;
+	(void)!xwrite_full(s_out, &n, sizeof(n));
+}
+
+static void s_note_asleep(void *arg)
+{
+	(void)arg;
+	s_note(NOTE_ASLEEP);
+}
+
+/* run path --probe code ms; NOTE_RUNNING once the exec has succeeded */
 static int s_exec(const char *path, long code, long ms)
 {
 	char cs[24], mss[24];
@@ -484,6 +510,8 @@ static int s_exec(const char *path, long code, long ms)
 	if (read(ep[0], &ee, sizeof(ee)) != sizeof(ee))
 		ee = 0;
 	close(ep[0]);
+	if (!ee)	/* FD_CLOEXEC closed the pipe: the program runs */
+		s_note(NOTE_RUNNING);
 	while (waitpid(pid, &st, 0) < 0)
 		if (errno != EINTR)
 			return -1;
@@ -511,6 +539,7 @@ void serve(int in, int out, const char *root)
 	sigaction(SIGSEGV, &sa, NULL);
 
 	for (;;) {
+		struct asleep_watch aw = { .started = false };
 		struct rreq q;
 		struct rrsp r = { .magic = RPC_MAGIC };
 		int64_t ret = 0;
@@ -528,6 +557,8 @@ void serve(int in, int out, const char *root)
 			_exit(1);
 		q.p1[255] = q.p2[255] = 0;
 		r.seq = q.seq;
+		s_out = out;
+		s_seq = q.seq;
 
 #define SV(x) do { ret = (x); if (ret < 0) e = errno; } while (0)
 #define NEED_OB(n) do { if (!grow(&ob, &ocap, (n))) { ret = -1; e = ENOMEM; goto reply; } } while (0)
@@ -691,9 +722,12 @@ void serve(int in, int out, const char *root)
 				e = EINVAL;
 				break;
 			}
+			if (c == F_SETLKW || c == F_OFD_SETLKW)
+				asleep_start(&aw, s_note_asleep, NULL);
 			intr_arm(q.a[6], q.a[7]);
 			SV(fcntl(q.a[0], c, &fl));
 			intr_disarm();
+			asleep_stop(&aw);
 			r.v[0] = fl.l_type;
 			r.v[1] = fl.l_start;
 			r.v[2] = fl.l_len;
@@ -702,9 +736,12 @@ void serve(int in, int out, const char *root)
 			break;
 		}
 		case ROP_FLOCK:
+			if ((q.a[1] & (LOCK_SH | LOCK_EX)) && !(q.a[1] & LOCK_NB))
+				asleep_start(&aw, s_note_asleep, NULL);
 			intr_arm(q.a[2], 0);
 			SV(flock(q.a[0], q.a[1]));
 			intr_disarm();
+			asleep_stop(&aw);
 			break;
 		case ROP_DUP:
 			SV(dup(q.a[0]));
@@ -985,6 +1022,28 @@ static struct stashed {
 	unsigned char *d;
 } g_stash[32];
 
+/* notes that arrived for requests of this process, see r_note_wait() */
+static struct {
+	uint32_t seq;
+	int what;
+} g_notes[16];
+static unsigned g_nnote;
+
+static void note_add(uint32_t seq, int what)
+{
+	g_notes[g_nnote++ % ARRAY_SIZE(g_notes)] = (typeof(g_notes[0])){ seq, what };
+}
+
+static bool note_take(uint32_t seq, int what)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(g_notes); i++)
+		if (g_notes[i].what && g_notes[i].seq == seq && (g_notes[i].what == what || what < 0)) {
+			g_notes[i].what = 0;
+			return true;
+		}
+	return false;
+}
+
 static uint32_t next_seq(void)
 {
 	return ((uint32_t)getpid() << 16) | (++g_ctr & 0xffff);
@@ -1104,9 +1163,17 @@ static int rrecv(long want, void *out, size_t outmax, struct rrsp *r)
 	struct rrsp h;
 	size_t take;
 
-	if (xread_full(g_pin, &h, sizeof(h)) || h.magic != RPC_MAGIC || h.len > RPC_MAXDATA) {
+	if (xread_full(g_pin, &h, sizeof(h)) || (h.magic != RPC_MAGIC && h.magic != RPC_NOTE) ||
+	    h.len > RPC_MAXDATA) {
 		fprintf(stderr, "fuse_posix: peer connection lost\n");
 		goto lost;
+	}
+	if (h.magic == RPC_NOTE) {
+		if (h.len && (!grow(&g_junk, &g_junkcap, h.len) || xread_full(g_pin, g_junk, h.len)))
+			goto lost;
+		if (mine(h.seq))
+			note_add(h.seq, h.v[0]);
+		return 0;
 	}
 	if (h.seq == (uint32_t)want) {
 		take = h.len < outmax ? h.len : outmax;
@@ -1172,6 +1239,8 @@ static int64_t rwait(long seq, void *out, size_t outmax, struct rrsp *r)
 		if (k)
 			break;
 	}
+	while (note_take(seq, -1))	/* the request is over: its notes too */
+		;
 	if (r->ret < 0)
 		errno = r->err;
 	return r->ret;
@@ -1202,11 +1271,31 @@ static int64_t rcall(struct rreq *q, const void *in, size_t inlen, void *out,
 	return rwait(rsend(q, in, inlen), out, outmax, r);
 }
 
-bool rready(void)
+/*
+ * Wait up to ms for node B's note what about request seq: 1 it came,
+ * 0 it did not (the request is still running), -1 the reply came without
+ * it (r_wait() then returns it at once) or the peer is gone.
+ */
+int r_note_wait(long seq, int what, int ms)
 {
-	struct pollfd pfd = { .fd = g_pin, .events = POLLIN };
+	double end = now_s() + ms / 1000.0;
+	struct rrsp r;
 
-	return poll(&pfd, 1, 0) > 0;
+	if (seq < 0)
+		return -1;
+	for (;;) {
+		struct pollfd pfd = { .fd = g_pin, .events = POLLIN };
+		double left = end - now_s();
+
+		if (note_take(seq, what))
+			return 1;
+		if (stash_find(seq) || g_peer_dead)
+			return -1;
+		if (left <= 0 || poll(&pfd, 1, (int)(left * 1000) + 1) <= 0)
+			return 0;
+		if (rrecv(-2, NULL, 0, &r) < 0)
+			return -1;
+	}
 }
 
 static void rpath(char *dst, const char *p)

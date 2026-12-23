@@ -8,6 +8,46 @@
 #include <poll.h>
 #include <pthread.h>
 
+/*
+ * A waiter must be asleep in its lock call before the holder releases the
+ * lock: the waiting side reports it (asleep_start(), NOTE_ASLEEP), and it
+ * must still wait WAIT_US later.  Without that report within ASLEEP_MS the
+ * check rests on a timeout only (WARN).  After an unrelated release it must
+ * still wait STILL_US later.
+ */
+#define WAIT_US   300000
+#define STILL_US  1000000
+
+/* no report that a waiter fell asleep: once per test */
+static void unproven(const char *who)
+{
+	static bool once;
+
+	if (once)
+		return;
+	once = true;
+	SOFT("%s's lock call was not seen asleep within %d s, so the checks that it waits rest on a timeout only",
+	     who, ASLEEP_MS / 1000);
+}
+
+/* process B's blocking request seq fell asleep and still waits WAIT_US later: 0, else -1 (message set) */
+static int b_blocked(long seq, const char *who, int line)
+{
+	int k = r_note_wait(seq, NOTE_ASLEEP, ASLEEP_MS);
+	long r;
+
+	if (k == 0)
+		unproven(who);
+	if (k >= 0)
+		usleep(WAIT_US);
+	if (!r_done(seq))
+		return 0;
+	r = r_lock_wait(seq, NULL);
+	setmsg("line %d: %s's blocking request returned (%s) while the conflicting lock was held", line, who,
+	       r ? en(errno) : "granted");
+	return -1;
+}
+
 /* ------------------------------------------------------------ single node, in-process probes */
 
 struct lkq {
@@ -311,8 +351,8 @@ static int t_remote_lock_wait(void)
 	t0 = now_s();
 	seq = r_lock_send(rf, RL_SETLKW, F_WRLCK, 0, 10);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	usleep(400000);
-	CHECK(!rready(), "node B's F_SETLKW returned while node A held the lock");
+	if (b_blocked(seq, "node B", __LINE__))
+		return R_FAIL;
 	tu = now_s();
 	TRY(lk(lf, F_SETLK, F_UNLCK, 0, 10));
 	r = r_wait(seq, NULL);
@@ -320,7 +360,7 @@ static int t_remote_lock_wait(void)
 	CHECK(r == 0 || errno != EINTR, "node B's F_SETLKW was not woken when node A unlocked: the safety signal ended its wait after %d s",
 	      SAFE_MS / 1000);
 	CHECK(r == 0, "node B F_SETLKW: %s", en(errno));
-	CHECK(t1 - t0 >= 0.3, "node B's F_SETLKW returned after %.3f s, before node A unlocked", t1 - t0);
+	CHECK(t1 - t0 >= WAIT_US / 1e6, "node B's F_SETLKW returned after %.3f s, before node A unlocked", t1 - t0);
 	if (t1 - tu > 2)
 		SOFT("node B's F_SETLKW woke up %.1f s after node A unlocked", t1 - tu);
 	EXPECT_ERR(lk(lf, F_SETLK, F_WRLCK, 0, 10), EACCES, EAGAIN);
@@ -440,7 +480,6 @@ static bool g_local;		/* process B runs on this node */
 static int g_bprobe;		/* process B's lock-free child, see b_try() */
 static char g_self[PATH_MAX];
 
-#define WAIT_US   300000	/* a waiter must still be blocked after this long */
 #define WAKE_SOFT 2.0		/* a waiter woken later than this after the release: WARN */
 #define TAIL      (1LL << 40)
 #define OFFMAX    ((off_t)0x7fffffffffffffffLL)
@@ -671,14 +710,25 @@ static int expect_gone(char side, int kind, short type, off_t s, off_t l, bool n
 
 /* ------------------------------------------------------------ processes on node A */
 
-struct waiter {
-	pid_t pid;
-	int fd;
-};
-
 struct wres {
 	int ret, err;
 };
+
+#define W_ASLEEP 1	/* a waiter's report before its result: asleep in the lock call */
+
+struct waiter {
+	pid_t pid;
+	int fd;
+	bool asleep, done;	/* it fell asleep in its lock call; it returned res */
+	struct wres res;
+};
+
+static void report_asleep(void *p)
+{
+	struct wres m = { W_ASLEEP, 0 };
+
+	(void)!write(*(int *)p, &m, sizeof(m));
+}
 
 /*
  * A process on node A locks P (wait: the blocking form, with a SA_RESTART
@@ -703,10 +753,15 @@ static int waiter_start(struct waiter *w, int kind, bool wait, short type, off_t
 		close_others(pfd[1]);
 		fd = open(P, O_RDWR);
 		if (fd >= 0) {
+			struct asleep_watch aw = { .started = false };
+
+			if (wait)
+				asleep_start(&aw, report_asleep, &pfd[1]);
 			intr_arm(SAFE_MS, restart_ms);
 			res.ret = do_lock(fd, kind, wait, type, s, l);
 			res.err = errno;
 			intr_disarm();
+			asleep_stop(&aw);
 		} else {
 			res.err = errno;
 		}
@@ -716,27 +771,47 @@ static int waiter_start(struct waiter *w, int kind, bool wait, short type, off_t
 	}
 	close(pfd[1]);
 	w->fd = pfd[0];
+	w->asleep = w->done = false;
 	return 0;
+}
+
+/* read the reports of w for up to ms, until it returned (or fell asleep, if asleep) */
+static void waiter_until(struct waiter *w, int ms, bool asleep)
+{
+	double end = now_s() + ms / 1000.0;
+
+	while (!w->done && !(asleep && w->asleep)) {
+		struct pollfd p = { .fd = w->fd, .events = POLLIN };
+		int left = (int)((end - now_s()) * 1000);
+		struct wres m;
+
+		if (poll(&p, 1, left > 0 ? left : 0) <= 0)
+			return;
+		if (read(w->fd, &m, sizeof(m)) != sizeof(m)) {
+			m.ret = -1;
+			m.err = EPIPE;
+		}
+		if (m.ret == W_ASLEEP) {
+			w->asleep = true;
+		} else {
+			w->res = m;
+			w->done = true;
+		}
+	}
 }
 
 static bool waiter_blocked(struct waiter *w)
 {
-	struct pollfd p = { .fd = w->fd, .events = POLLIN };
-
-	return poll(&p, 1, 0) == 0;
+	waiter_until(w, 0, false);
+	return !w->done;
 }
 
 static bool waiter_result(struct waiter *w, int ms, struct wres *res)
 {
-	struct pollfd p = { .fd = w->fd, .events = POLLIN };
-
-	if (poll(&p, 1, ms) <= 0)
-		return false;
-	if (read(w->fd, res, sizeof(*res)) != sizeof(*res)) {
-		res->ret = -1;
-		res->err = EPIPE;
-	}
-	return true;
+	waiter_until(w, ms, false);
+	if (w->done)
+		*res = w->res;
+	return w->done;
 }
 
 /* kill it: process termination releases its locks */
@@ -776,17 +851,27 @@ static int a_hold(struct waiter *w, int kind, short type, off_t s, off_t l)
 		     __LINE__, NA, lkdesc(kind, type, s, l), en(_e));	\
 } while (0)
 
-/* a process on node A waits for a lock; it must still wait WAIT_US later */
+/* a process on node A waits for a lock: it falls asleep in the call and still waits WAIT_US later */
+static int a_waits(struct waiter *w, int kind, short type, off_t s, off_t l, int line)
+{
+	if (waiter_start(w, kind, true, type, s, l, 0)) {
+		setmsg("line %d: fork: %s", line, en(errno));
+		return -1;
+	}
+	waiter_until(w, ASLEEP_MS, true);
+	if (!w->asleep && !w->done)
+		unproven(NA);
+	if (!w->done)
+		usleep(WAIT_US);
+	if (waiter_blocked(w))
+		return 0;
+	setmsg("line %d: a process on %s waiting for %s returned (%s) while the conflicting lock was held",
+	       line, NA, lkdesc(kind, type, s, l), w->res.ret ? en(w->res.err) : "granted");
+	return -1;
+}
+
 #define A_WAITS(w, kind, type, s, l, ...) do {				\
-	struct wres _res;						\
-	if (waiter_start(w, kind, true, type, s, l, 0))			\
-		FAIL("fork: %s", en(errno));				\
-	usleep(WAIT_US);						\
-	if (!waiter_blocked(w)) {					\
-		waiter_result(w, 0, &_res);				\
-		setmsg("line %d: a process on %s waiting for %s returned (%s) while the conflicting lock was held", \
-		       __LINE__, NA, lkdesc(kind, type, s, l),	\
-		       _res.ret ? en(_res.err) : "granted");		\
+	if (a_waits(w, kind, type, s, l, __LINE__)) {			\
 		addmsg(__VA_ARGS__);					\
 		return R_FAIL;						\
 	}								\
@@ -835,11 +920,20 @@ static int a_woken(struct waiter *w, double t0, int line, const char *what, int 
 
 /* ------------------------------------------------------------ waits of process B */
 
+/* B's request seq falls asleep in its lock call and still waits WAIT_US later */
 #define B_BLOCKED(seq, ...) do {					\
-	usleep(WAIT_US);						\
+	if (b_blocked(seq, NB, __LINE__)) {				\
+		addmsg(__VA_ARGS__);					\
+		return R_FAIL;						\
+	}								\
+} while (0)
+
+/* B's request seq, already seen waiting, still waits STILL_US after an unrelated release */
+#define B_STILL(seq, ...) do {						\
+	usleep(STILL_US);						\
 	if (r_done(seq)) {						\
 		long _r = r_lock_wait(seq, NULL);			\
-		setmsg("line %d: %s's blocking request returned (%s) while the conflicting lock was held", \
+		setmsg("line %d: %s's blocking request returned (%s) although nothing it waits for was released", \
 		       __LINE__, NB, _r ? en(errno) : "granted");	\
 		addmsg(__VA_ARGS__);					\
 		return R_FAIL;						\
@@ -1396,7 +1490,7 @@ static int sc_wake(void)
 	seq = b_waits(bf, K_POSIX, F_WRLCK, 40, 10);
 	B_BLOCKED(seq, "%s holds a write lock on [0,100)", NA);
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 10));
-	B_BLOCKED(seq, "%s unlocked [0,10) only, which does not free the waited-for [40,50)", NA);
+	B_STILL(seq, "%s unlocked [0,10) only, which does not free the waited-for [40,50)", NA);
 	t0 = now_s();
 	TRY(lk(fd, F_SETLK, F_UNLCK, 30, 30));
 	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 40, 10, "the holder unlocked [30,60) of [0,100)");
@@ -1501,7 +1595,7 @@ static int sc_readers(void)
 	seq = b_waits(bf, K_POSIX, F_WRLCK, 0, 10);
 	B_BLOCKED(seq, "two processes on %s hold read locks on [0,10)", NA);
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 10));
-	B_BLOCKED(seq, "one of two readers on %s unlocked, the other still holds its read lock on [0,10)", NA);
+	B_STILL(seq, "one of two readers on %s unlocked, the other still holds its read lock on [0,10)", NA);
 	t0 = now_s();
 	waiter_end(&h);
 	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 0, 10, "the last reader was killed");
@@ -1595,6 +1689,8 @@ static int sc_restart(void)
 		TRY(lk(fd, F_SETLK, F_WRLCK, 0, 10));
 		seq = r_lockx_send(bf, kind == K_OFD ? RL_OFD_SETLKW : RL_SETLKW, F_WRLCK, SEEK_SET, 0, 10,
 				   SAFE_MS, 200);
+		if (!r_note_wait(seq, NOTE_ASLEEP, ASLEEP_MS))
+			unproven(NB);
 		usleep(800000);
 		if (r_done(seq)) {
 			r = r_lock_wait(seq, NULL);
@@ -1606,14 +1702,13 @@ static int sc_restart(void)
 		B_WOKEN(seq, t0, kind, F_WRLCK, 0, 10, "the holder unlocked; a SA_RESTART signal had come meanwhile");
 		if (waiter_start(&w, kind, true, F_WRLCK, 0, 10, 200))
 			FAIL("fork: %s", en(errno));
+		waiter_until(&w, ASLEEP_MS, true);
+		if (!w.asleep && !w.done)
+			unproven(NA);
 		usleep(800000);
-		if (!waiter_blocked(&w)) {
-			struct wres res;
-
-			waiter_result(&w, 0, &res);
+		if (!waiter_blocked(&w))
 			FAIL("a process on %s: %s F_SETLKW returned (%s) when a signal whose handler has SA_RESTART came while %s held the lock: Linux restarts it",
-			     NA, kname[kind], res.ret ? en(res.err) : "granted", NB);
-		}
+			     NA, kname[kind], w.res.ret ? en(w.res.err) : "granted", NB);
 		t0 = now_s();
 		TRY(r_lock(bf, kind == K_OFD ? RL_OFD_SETLK : RL_SETLK, F_UNLCK, 0, 0, NULL));
 		A_WOKEN(&w, t0, kind, F_WRLCK, 0, 10, "the holder unlocked; a SA_RESTART signal had come meanwhile");
@@ -2292,7 +2387,7 @@ static int sc_flock_rules(void)
 	seq = b_waits(bf, K_FLOCK, F_WRLCK, 0, 0);
 	B_BLOCKED(seq, "%s holds LOCK_EX", NA);
 	close(f2);
-	B_BLOCKED(seq, "%s closed one of two dup()ed descriptors of the locked open file description", NA);
+	B_STILL(seq, "%s closed one of two dup()ed descriptors of the locked open file description", NA);
 	t0 = now_s();
 	close(d);
 	B_WOKEN(seq, t0, K_FLOCK, F_WRLCK, 0, 0, "the holder closed the last descriptor of the open file description");
@@ -2473,6 +2568,7 @@ struct targ {
 	off_t s, l;
 	int ret, err;
 	volatile int done;
+	volatile pid_t tid;
 };
 
 static void *thr_lock(void *p)
@@ -2480,6 +2576,7 @@ static void *thr_lock(void *p)
 	struct targ *a = p;
 	struct flock fl = { .l_type = a->type, .l_whence = SEEK_SET, .l_start = a->s, .l_len = a->l };
 
+	a->tid = gettid();
 	a->ret = fcntl(a->fd, a->cmd, &fl);
 	a->err = errno;
 	a->done = 1;
@@ -2544,6 +2641,11 @@ static int t_lock_threads(void)
 	a = (struct targ){ .fd = f2, .cmd = F_OFD_SETLKW, .type = F_WRLCK, .s = 50, .l = 10 };
 	if (pthread_create(&t, NULL, thr_lock, &a))
 		FAIL("pthread_create failed");
+	for (double t0 = now_s(); !a.done && !(a.tid && wait_asleep(a.tid, 50)); )
+		if (now_s() - t0 > ASLEEP_MS / 1000.0) {
+			unproven("another thread");
+			break;
+		}
 	usleep(WAIT_US);
 	CHECK(!a.done, "another thread's F_OFD_SETLKW on [50,60) returned (%s) while this thread's OFD lock was held",
 	      a.ret ? en(a.err) : "granted");

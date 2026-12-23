@@ -510,7 +510,7 @@ static int t_remote_read_torn(void)
 	rf = TRY(r_open("f", O_RDONLY, 0));
 	seq = r_read_torn_send(rf, 0, len, 1000);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	while (!rready()) {
+	while (!r_done(seq)) {
 		CHECK(pwrite(lf, (writes & 1) ? b : a, len, 0) == (ssize_t)len, "node A pwrite: %s", en(errno));
 		writes++;
 	}
@@ -670,7 +670,7 @@ static int t_remote_rename_atomic(void)
 	TRY(mkfile("target", "V0000000", 8));
 	seq = r_open_loop_send("target", 1500, 8);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	while (!rready()) {
+	while (!r_done(seq)) {
 		snprintf(tmp, sizeof(tmp), "tmp%ld", i);
 		snprintf(val, sizeof(val), "V%07ld", i % 10000000);
 		TRY(mkfile(tmp, val, 8));

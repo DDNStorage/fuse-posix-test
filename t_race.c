@@ -815,7 +815,7 @@ static int t_remote_mmap_store_rwrite_race(void)
 	rf = TRY(r_open("f", O_RDWR, 0));
 	seq = r_race_loop_send(RL_PWRITE2, rf, NULL, "stop", 0, 256, 'b', 2000);
 	CHECK(seq >= 0, "node B loop: %s", en(errno));
-	while (!rready()) {
+	while (!r_done(seq)) {
 		char c[SLOT + 1];
 
 		snprintf(c, sizeof(c), "%08ld", stores % 100000000);
