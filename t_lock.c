@@ -792,7 +792,24 @@ static int a_hold(struct waiter *w, int kind, short type, off_t s, off_t l)
 	}								\
 } while (0)
 
-static int a_woken(struct waiter *w, double t0, int line, const char *what)
+/*
+ * A wait returned 0: the waiter (on side) must now hold what it waited for,
+ * so a lock-free process on the other side conflicts with it.  A write lock
+ * is probed with a read lock, which other readers do not hide.
+ */
+static int woken_holds(char side, int kind, short type, off_t s, off_t l, int line, const char *what)
+{
+	short probe = type == F_WRLCK ? F_RDLCK : F_WRLCK;
+
+	if (!expect(side == 'A' ? 'B' : 'A', kind, probe, s, l, true, line))
+		return R_PASS;
+	addmsg("the wait on %s for %s returned 0 after %s, but the lock was not granted", side == 'A' ? NA : NB,
+	       lkdesc(kind, type, s, l), what);
+	return R_FAIL;
+}
+
+static int a_woken(struct waiter *w, double t0, int line, const char *what, int kind, short type, off_t s,
+		   off_t l)
 {
 	struct wres res;
 	double d;
@@ -803,12 +820,18 @@ static int a_woken(struct waiter *w, double t0, int line, const char *what)
 	if (res.ret)
 		FAIL("line %d: the waiting process on %s %s after %s", line, NA,
 		     res.err == EINTR ? "was not woken (the safety signal ended its wait)" : en(res.err), what);
+	if (woken_holds('A', kind, type, s, l, line, what))
+		return R_FAIL;
 	if (d > WAKE_SOFT)
 		SOFT("the waiting process on %s woke up %.1f s after %s", NA, d, what);
 	return R_PASS;
 }
 
-#define A_WOKEN(w, t0, what) do { if (a_woken(w, t0, __LINE__, what)) return R_FAIL; } while (0)
+/* the waiter w, waiting for a kind lock of type on [s,+l), returns 0 and holds it */
+#define A_WOKEN(w, t0, kind, type, s, l, what) do {			\
+	if (a_woken(w, t0, __LINE__, what, kind, type, s, l))		\
+		return R_FAIL;						\
+} while (0)
 
 /* ------------------------------------------------------------ waits of process B */
 
@@ -823,7 +846,7 @@ static int a_woken(struct waiter *w, double t0, int line, const char *what)
 	}								\
 } while (0)
 
-static int b_woken(long seq, double t0, int line, const char *what)
+static int b_woken(long seq, double t0, int line, const char *what, int kind, short type, off_t s, off_t l)
 {
 	double d;
 	long r;
@@ -841,12 +864,18 @@ static int b_woken(long seq, double t0, int line, const char *what)
 	if (r)
 		FAIL("line %d: %s's blocking request %s after %s", line, NB,
 		     e == EINTR ? "was not woken (the safety signal ended its wait)" : en(e), what);
+	if (woken_holds('B', kind, type, s, l, line, what))
+		return R_FAIL;
 	if (d > WAKE_SOFT)
 		SOFT("%s woke up %.1f s after %s", NB, d, what);
 	return R_PASS;
 }
 
-#define B_WOKEN(seq, t0, what) do { if (b_woken(seq, t0, __LINE__, what)) return R_FAIL; } while (0)
+/* B's request seq, waiting for a kind lock of type on [s,+l), returns 0 and holds it */
+#define B_WOKEN(seq, t0, kind, type, s, l, what) do {			\
+	if (b_woken(seq, t0, __LINE__, what, kind, type, s, l))		\
+		return R_FAIL;						\
+} while (0)
 
 /*
  * n times: one side opens the file, locks [100,110) with kind and closes the
@@ -1156,7 +1185,7 @@ static int sc_replace(void)
 	B_BLOCKED(seq, "%s upgrades its read lock on [450,460) while %s holds a read lock on [400,500)", NB, NA);
 	t0 = now_s();
 	TRY(lk(fd, F_SETLK, F_UNLCK, 440, 30));
-	B_WOKEN(seq, t0, "the other reader unlocked [440,470), which covers the waiting upgrade");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 450, 10, "the other reader unlocked [440,470), which covers the waiting upgrade");
 	HELD('A', K_POSIX, F_RDLCK, 455, 1, "%s's upgrade of [450,460) to a write lock completed", NB);
 	TRY(r_lock(bf, RL_SETLK, F_RDLCK, 450, 10, NULL));
 	FREE('A', K_POSIX, F_RDLCK, 450, 10, "%s downgraded [450,460) to a read lock", NB);
@@ -1169,7 +1198,10 @@ static int sc_replace(void)
 	A_WAITS(&w, K_POSIX, F_RDLCK, 600, 10, "%s holds a write lock on [600,610)", NB);
 	t0 = now_s();
 	TRY(r_lock(bf, RL_SETLK, F_RDLCK, 600, 10, NULL));
-	A_WOKEN(&w, t0, "the writer downgraded to a read lock");
+	A_WOKEN(&w, t0, K_POSIX, F_RDLCK, 600, 10, "the writer downgraded to a read lock");
+	/* B's own read lock answers the probe too: without it, only the reader's is left */
+	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 600, 10, NULL));
+	HELD('B', K_POSIX, F_WRLCK, 600, 10, "the reader on %s woken by the downgrade holds a read lock on [600,610)", NA);
 	waiter_end(&w);
 	DONE();
 }
@@ -1357,7 +1389,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s holds a write lock on [0,10)", NA);
 	t0 = now_s();
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 10));
-	B_WOKEN(seq, t0, "the holder unlocked");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 0, 10, "the holder unlocked");
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 
 	TRY(lk(fd, F_SETLK, F_WRLCK, 0, 100));
@@ -1367,7 +1399,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s unlocked [0,10) only, which does not free the waited-for [40,50)", NA);
 	t0 = now_s();
 	TRY(lk(fd, F_SETLK, F_UNLCK, 30, 30));
-	B_WOKEN(seq, t0, "the holder unlocked [30,60) of [0,100)");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 40, 10, "the holder unlocked [30,60) of [0,100)");
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
 
@@ -1376,9 +1408,11 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s holds a write lock on [100,110)", NA);
 	t0 = now_s();
 	TRY(lk(fd, F_SETLK, F_RDLCK, 100, 10));
-	B_WOKEN(seq, t0, "the holder downgraded its write lock to a read lock");
-	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
+	B_WOKEN(seq, t0, K_POSIX, F_RDLCK, 100, 10, "the holder downgraded its write lock to a read lock");
+	/* A's own read lock answers the probe too: without it, only B's is left */
 	TRY(lk(fd, F_SETLK, F_UNLCK, 0, 0));
+	HELD('A', K_POSIX, F_WRLCK, 100, 10, "%s, woken by the downgrade, holds a read lock on [100,110)", NB);
+	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 
 	TRY(lk(fd, F_SETLK, F_WRLCK, 200, 10));
 	fd2 = TRY(open("f", O_RDONLY));
@@ -1386,7 +1420,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s holds a write lock on [200,210)", NA);
 	t0 = now_s();
 	close(fd2);
-	B_WOKEN(seq, t0, "the holder closed another descriptor of the file");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 200, 10, "the holder closed another descriptor of the file");
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 
 	A_HOLD(&w, K_POSIX, F_WRLCK, 300, 10);
@@ -1394,7 +1428,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "a process on %s holds a write lock on [300,310)", NA);
 	t0 = now_s();
 	waiter_end(&w);
-	B_WOKEN(seq, t0, "the holding process was killed");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 300, 10, "the holding process was killed");
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 
 	fo = TRY(open("f", O_RDWR));
@@ -1403,7 +1437,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s holds an OFD write lock on [400,410)", NA);
 	t0 = now_s();
 	close(fo);
-	B_WOKEN(seq, t0, "the holder closed the only descriptor of its open file description");
+	B_WOKEN(seq, t0, K_OFD, F_WRLCK, 400, 10, "the holder closed the only descriptor of its open file description");
 	TRY(r_lock(bo, RL_OFD_SETLK, F_UNLCK, 0, 0, NULL));
 
 	fo = TRY(open("f", O_RDWR));
@@ -1412,7 +1446,7 @@ static int sc_wake(void)
 	B_BLOCKED(seq, "%s holds an OFD write lock on [500,510)", NA);
 	t0 = now_s();
 	TRY(ofd(fo, F_OFD_SETLK, F_UNLCK, 500, 10));
-	B_WOKEN(seq, t0, "the OFD lock in the way of the process-owned one was unlocked");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 500, 10, "the OFD lock in the way of the process-owned one was unlocked");
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
 	close(fo);
 
@@ -1421,7 +1455,7 @@ static int sc_wake(void)
 	A_WAITS(&w, K_POSIX, F_WRLCK, 600, 10, "%s holds a write lock on [600,610)", NB);
 	t0 = now_s();
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 600, 10, NULL));
-	A_WOKEN(&w, t0, "the holder unlocked");
+	A_WOKEN(&w, t0, K_POSIX, F_WRLCK, 600, 10, "the holder unlocked");
 	waiter_end(&w);
 
 	TRY(r_lock(bf, RL_SETLK, F_WRLCK, 700, 10, NULL));
@@ -1429,7 +1463,7 @@ static int sc_wake(void)
 	A_WAITS(&w, K_POSIX, F_WRLCK, 700, 10, "%s holds a write lock on [700,710)", NB);
 	t0 = now_s();
 	TRY(r_close(bf2));
-	A_WOKEN(&w, t0, "the holder closed another descriptor of the file");
+	A_WOKEN(&w, t0, K_POSIX, F_WRLCK, 700, 10, "the holder closed another descriptor of the file");
 	waiter_end(&w);
 
 	b2 = TRY(r_fork(false));
@@ -1440,14 +1474,14 @@ static int sc_wake(void)
 	A_WAITS(&w, K_POSIX, F_WRLCK, 800, 10, "a process on %s holds a write lock on [800,810)", NB);
 	t0 = now_s();
 	TRY(r_kill(b2, SIGKILL));
-	A_WOKEN(&w, t0, "the holding process was killed");
+	A_WOKEN(&w, t0, K_POSIX, F_WRLCK, 800, 10, "the holding process was killed");
 	waiter_end(&w);
 
 	TRY(r_lock(bo, RL_OFD_SETLK, F_WRLCK, 900, 10, NULL));
 	A_WAITS(&w, K_OFD, F_WRLCK, 900, 10, "%s holds an OFD write lock on [900,910)", NB);
 	t0 = now_s();
 	TRY(r_close(bo));
-	A_WOKEN(&w, t0, "the holder closed the only descriptor of its open file description");
+	A_WOKEN(&w, t0, K_OFD, F_WRLCK, 900, 10, "the holder closed the only descriptor of its open file description");
 	waiter_end(&w);
 	DONE();
 }
@@ -1470,13 +1504,13 @@ static int sc_readers(void)
 	B_BLOCKED(seq, "one of two readers on %s unlocked, the other still holds its read lock on [0,10)", NA);
 	t0 = now_s();
 	waiter_end(&h);
-	B_WOKEN(seq, t0, "the last reader was killed");
+	B_WOKEN(seq, t0, K_POSIX, F_WRLCK, 0, 10, "the last reader was killed");
 	A_WAITS(&w1, K_POSIX, F_RDLCK, 0, 10, "%s holds a write lock on [0,10)", NB);
 	A_WAITS(&w2, K_POSIX, F_RDLCK, 0, 10, "%s holds a write lock on [0,10)", NB);
 	t0 = now_s();
 	TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 10, NULL));
-	A_WOKEN(&w1, t0, "the writer unlocked");
-	A_WOKEN(&w2, t0, "the writer unlocked (two waiting readers share the range)");
+	A_WOKEN(&w1, t0, K_POSIX, F_RDLCK, 0, 10, "the writer unlocked");
+	A_WOKEN(&w2, t0, K_POSIX, F_RDLCK, 0, 10, "the writer unlocked (two waiting readers share the range)");
 	r = r_lock(bf, RL_SETLK, F_WRLCK, 0, 10, NULL);
 	CHECK(r < 0 && busy(errno), "%s got a write lock on [0,10) (%s) while two readers on %s hold it",
 	      NB, r ? en(errno) : "granted", NA);
@@ -1569,7 +1603,7 @@ static int sc_restart(void)
 		}
 		t0 = now_s();
 		TRY(lk(fd, F_SETLK, F_UNLCK, 0, 10));
-		B_WOKEN(seq, t0, "the holder unlocked; a SA_RESTART signal had come meanwhile");
+		B_WOKEN(seq, t0, kind, F_WRLCK, 0, 10, "the holder unlocked; a SA_RESTART signal had come meanwhile");
 		if (waiter_start(&w, kind, true, F_WRLCK, 0, 10, 200))
 			FAIL("fork: %s", en(errno));
 		usleep(800000);
@@ -1582,7 +1616,7 @@ static int sc_restart(void)
 		}
 		t0 = now_s();
 		TRY(r_lock(bf, kind == K_OFD ? RL_OFD_SETLK : RL_SETLK, F_UNLCK, 0, 0, NULL));
-		A_WOKEN(&w, t0, "the holder unlocked; a SA_RESTART signal had come meanwhile");
+		A_WOKEN(&w, t0, kind, F_WRLCK, 0, 10, "the holder unlocked; a SA_RESTART signal had come meanwhile");
 		waiter_end(&w);
 		GONE('B', K_POSIX, F_WRLCK, 0, 10, "the process on %s that held [0,10) was killed", NA);
 	}
@@ -1658,7 +1692,7 @@ static int sc_deadlock(void)
 			     NA, en(res.e));
 		t0 = now_s();
 		(void)!write(to[1], "U", 1);
-		B_WOKEN(seq, t0, "the other side of the deadlock unlocked");
+		B_WOKEN(seq, t0, K_POSIX, F_WRLCK, a, 10, "the other side of the deadlock unlocked");
 		kill(c, SIGKILL);
 		waitpid(c, &st, 0);
 		close(to[1]);
@@ -2233,7 +2267,7 @@ static int sc_flock_rules(void)
 	B_BLOCKED(seq, "%s holds LOCK_EX", NA);
 	t0 = now_s();
 	TRY(flock(fd, LOCK_UN));
-	B_WOKEN(seq, t0, "the holder did LOCK_UN");
+	B_WOKEN(seq, t0, K_FLOCK, F_WRLCK, 0, 0, "the holder did LOCK_UN");
 	TRY(r_flock(bf, LOCK_UN));
 	f2 = TRY(open("f", O_RDWR));
 	TRY(flock(f2, LOCK_EX));
@@ -2244,20 +2278,20 @@ static int sc_flock_rules(void)
 	B_BLOCKED(seq, "%s closed one of two dup()ed descriptors of the locked open file description", NA);
 	t0 = now_s();
 	close(d);
-	B_WOKEN(seq, t0, "the holder closed the last descriptor of the open file description");
+	B_WOKEN(seq, t0, K_FLOCK, F_WRLCK, 0, 0, "the holder closed the last descriptor of the open file description");
 	TRY(r_flock(bf, LOCK_UN));
 	A_HOLD(&w, K_FLOCK, F_WRLCK, 0, 0);
 	seq = b_waits(bf, K_FLOCK, F_WRLCK, 0, 0);
 	B_BLOCKED(seq, "a process on %s holds LOCK_EX", NA);
 	t0 = now_s();
 	waiter_end(&w);
-	B_WOKEN(seq, t0, "the holding process was killed");
+	B_WOKEN(seq, t0, K_FLOCK, F_WRLCK, 0, 0, "the holding process was killed");
 	TRY(r_flock(bf, LOCK_UN));
 	TRY(r_flock(bf, LOCK_EX));
 	A_WAITS(&w, K_FLOCK, F_WRLCK, 0, 0, "%s holds LOCK_EX", NB);
 	t0 = now_s();
 	TRY(r_flock(bf, LOCK_UN));
-	A_WOKEN(&w, t0, "the holder did LOCK_UN");
+	A_WOKEN(&w, t0, K_FLOCK, F_WRLCK, 0, 0, "the holder did LOCK_UN");
 	waiter_end(&w);
 	GONE('B', K_FLOCK, F_WRLCK, 0, 0, "the process on %s that held LOCK_EX was killed", NA);
 
