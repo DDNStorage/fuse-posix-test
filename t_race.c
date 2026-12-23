@@ -3,7 +3,9 @@
  * Races between writes and stores through a shared mapping to the same pages,
  * while something drops the page cache under them: statx() with
  * AT_STATX_FORCE_SYNC, the other node's statx() or write(), an O_DIRECT write.
- * And size changes under a mapping: truncate, msync(MS_INVALIDATE), growth.
+ * And size changes under a mapping: truncate, growth.  POSIX leaves a mapping's
+ * view of the part a size change added or removed unspecified, so there a new
+ * mapping must be right and an old one only warns.
  *
  * What these look for loses data silently: a pwrite(), a store or an O_DIRECT
  * write that returned is gone from the file, or a read inside the file returns
@@ -261,7 +263,8 @@ static int ht_run(int mode)
 	struct ht t[8];
 	pthread_t th[8];
 	long loops = -1, seq = -1, ops = 0;
-	int fd, wfd, rf = -1, pfd = -1, fails = 0, met = 0;
+	int fd, wfd, rf = -1, pfd = -1, fails = 0, met = 0, soft_dio = 0, soft_map = 0;
+	char dio_msg[400] = "", sv[sizeof(g_msg)];
 	pid_t child = -1;
 	ssize_t k;
 
@@ -300,8 +303,13 @@ static int ht_run(int mode)
 	for (pass = 0; pass == 0 || (now_s() - t0 < budget && (pass < 200 || (mode == HT_R_WRITE && !met)));
 	     pass++) {
 		if (pass) {
-			TRY(ftruncate(fd, 0));		/* a fresh hole for each pass, as holetest */
+			/* a fresh hole for each pass, as holetest, and a mapping made after it (an old
+			 * one's view of pages whose end-of-file status changed is unspecified) */
+			munmap(map, len);
+			TRY(ftruncate(fd, 0));
 			TRY(ftruncate(fd, flen));
+			map = mmap(NULL, len, RW, MAP_SHARED, fd, 0);
+			CHECK(map != MAP_FAILED, "mmap: %s", en(errno));
 		}
 		ht_model(m, ps, np, slots, pass);
 		for (int i = 0; i < nt; i++) {
@@ -325,11 +333,25 @@ static int ht_run(int mode)
 		} else if ((k = dio_read_all("f", rb, flen + ps)) != -2) {
 			if (mode == HT_R_WRITE)
 				ht_rwrite_model(m, rb, k, len);
-			if (ht_compare("O_DIRECT read (the server's copy)", pass, rb, k, m, flen, ps, np, nt))
-				fails++;
+			strcpy(sv, g_msg);
+			if (ht_compare("O_DIRECT read (the server's copy)", pass, rb, k, m, flen, ps, np, nt)) {
+				/* O_DIRECT is Linux: only the tests tagged so fail on it */
+				if (mode != HT_PLAIN && mode != HT_R_WRITE) {
+					fails++;
+				} else {
+					if (!soft_dio++)
+						snprintf(dio_msg, sizeof(dio_msg), "%s", g_msg);
+					strcpy(g_msg, sv);
+				}
+			}
 		}
-		if (!fails && map_check("the mapping", map, m, len))
-			fails++;
+		if (!fails) {
+			int r = map_check_inval("the mapping", map, len, m, len, fd, -1);
+
+			if (r < 0)
+				fails++;
+			soft_map += r > 0;
+		}
 		if (fails)
 			break;
 	}
@@ -368,7 +390,13 @@ static int ht_run(int mode)
 	if (loops >= 0)
 		addmsg("%ld loop calls", loops);
 	munmap(map, len);
-	return R_PASS;
+	if (soft_dio)
+		SOFT("in %d passes an O_DIRECT read (Linux, not POSIX) disagreed with read() after msync and fsync; "
+		     "first: %s", soft_dio, dio_msg);
+	if (soft_map)
+		SOFT("in %d passes the mapping showed the pwrite()s only after msync(MS_INVALIDATE) (POSIX allows this)",
+		     soft_map);
+	DONE();
 }
 
 static int t_mmap_pwrite_store_race(void) { return ht_run(HT_PLAIN); }
@@ -426,7 +454,7 @@ static int t_rw_extend_hole_read(void)
 	const size_t exts[] = { 0x100, ps + 0x100, 0x40000 };	/* the write() starts this far after the EOF page */
 	unsigned char *model = amalloc(1 << 20), *rb = amalloc(1 << 20), *b = amalloc(4 * ps);
 	struct hv h = { 0 };
-	int variants = 0, by_p[7] = { 0 }, n_p[7] = { 0 }, by_s[4] = { 0 }, n_s[4] = { 0 };
+	int variants = 0, by_p[7] = { 0 }, n_p[7] = { 0 }, by_s[4] = { 0 }, n_s[4] = { 0 }, soft5 = 0;
 
 	static const char *tn[] = { "written", "written, ftruncate() to the same size",
 				    "written 0x20000 bytes, ftruncate() down" };
@@ -441,7 +469,8 @@ static int t_rw_extend_hole_read(void)
 					{ s0, 0x100 }, { pend, 0x100 }, { off - 0x100, 0x100 }, { eofpg, 2 * ps },
 					{ off, len },
 				};
-				char fn[32], what[300];
+				char fn[32], what[300], pf[600];
+				size_t slo = 0, shi = 0;	/* stored by pi 5, no msync */
 				struct stat st;
 				int fd;
 
@@ -470,6 +499,8 @@ static int t_rw_extend_hole_read(void)
 						memcpy(model + mo, b, s0 - mo);
 						if (pi != 5)
 							TRY(msync(m, s0 - pg, MS_SYNC));
+						else
+							slo = mo, shi = s0;
 					}
 					munmap(m, s0 - pg);
 				}
@@ -487,7 +518,11 @@ static int t_rw_extend_hole_read(void)
 				int before = h.fails;
 
 				/* read before any stat(): a stat() refreshes the size and hides the bug */
-				for (unsigned qi = 0; qi < ARRAY_SIZE(probes); qi++) {
+				for (int attempt = 0; attempt < 2; attempt++) {
+					bool store_only = false;
+
+					pf[0] = 0;
+					for (unsigned qi = 0; qi < ARRAY_SIZE(probes); qi++) {
 						size_t po = probes[qi][0], pl = probes[qi][1];
 						ssize_t k;
 						long d;
@@ -497,17 +532,30 @@ static int t_rw_extend_hole_read(void)
 						k = pread_full(fd, rb, pl, po);
 						d = k == (ssize_t)pl ? memdiff(rb, model + po, pl) : -1;
 						if (k != (ssize_t)pl) {
-							hv_fail(&h, "%s: read() [%#zx,+%#zx) returned %#zx%s", what, po, pl,
-								k < 0 ? 0 : (size_t)k,
-								k >= 0 && po + k == s0 ? " (stops at the old EOF)" : "");
+							snprintf(pf, sizeof(pf), "%s: read() [%#zx,+%#zx) returned %#zx%s", what, po,
+								 pl, k < 0 ? 0 : (size_t)k,
+								 k >= 0 && po + k == s0 ? " (stops at the old EOF)" : "");
 							break;
 						}
 						if (d >= 0) {
-							hv_fail(&h, "%s: read() at %#zx reads 0x%02x, want 0x%02x", what, po + d,
-								rb[d], model[po + d]);
+							snprintf(pf, sizeof(pf), "%s: read() at %#zx reads 0x%02x, want 0x%02x%s",
+								 what, po + d, rb[d], model[po + d],
+								 attempt ? " (also after fsync)" : "");
+							store_only = po + d >= slo && po + d < shi;
 							break;
 						}
 					}
+					if (!pf[0]) {
+						soft5 += attempt;
+						break;
+					}
+					/* a store whose mapping went without msync: fsync is where it must be in the file */
+					if (attempt || !store_only) {
+						hv_fail(&h, "%s", pf);
+						break;
+					}
+					TRY(fsync(fd));
+				}
 				TRY(fstat(fd, &st));
 				if (st.st_size != (off_t)s1 && h.fails == before)
 					hv_fail(&h, "%s: fstat size %lld, want %#zx", what, (long long)st.st_size, s1);
@@ -531,7 +579,10 @@ static int t_rw_extend_hole_read(void)
 		FAIL("%d of %d cases: %s. First: %s", h.fails, variants, sum, h.list);
 	}
 	addmsg("%d cases", variants);
-	return R_PASS;
+	if (soft5)
+		SOFT("%d times read() saw a store whose mapping was removed without msync only after fsync (POSIX allows this)",
+		     soft5);
+	DONE();
 }
 
 /*
@@ -643,7 +694,9 @@ static int t_rw_fsx_hole_replay(void)
  * mmap.long_lived's SIGBUS: grow the file with ftruncate(), shrink it, store
  * into what is left, fsync, read the mapping, then write() beyond EOF and
  * store into the hole that left, through the mapping that was there all
- * along.
+ * along.  Its view of pages whose end-of-file status changed since mmap() is
+ * unspecified, so a variant that fails there runs again with a mapping made
+ * after each size change, which must work.
  */
 static int t_mmap_shrink_extend_store(void)
 {
@@ -652,8 +705,9 @@ static int t_mmap_shrink_extend_store(void)
 	const size_t shrink[] = { 0x2e2, 0, ps - 1, ps + 5, 3 * ps };
 	const size_t ext[][2] = { { 0x72d0, 0xc2a }, { 4 * ps + 100, 64 }, { 7 * ps, ps } };
 	unsigned char *model = amalloc(ml + ps), *b = amalloc(ml), *map;
+	char first_soft[600] = "";
 	struct hv h = { 0 };
-	int fd, variants = 0;
+	int fd, variants = 0, soft = 0;
 
 	fd = TRY(open("f", O_RDWR | O_CREAT | O_TRUNC, 0644));
 	map = mmap(NULL, ml, RW, MAP_SHARED, fd, 0);
@@ -662,74 +716,97 @@ static int t_mmap_shrink_extend_store(void)
 		for (unsigned ei = 0; ei < ARRAY_SIZE(ext); ei++)
 			for (int pre = 0; pre < 3; pre++) {
 				size_t s1 = shrink[si], off = ext[ei][0], len = ext[ei][1], s2 = off + len;
-				size_t hole = (s1 + ps) & ~(ps - 1), o, l;
-				char what[200];
-				int s;
 
 				if (off <= s1 || s2 > ml)
 					continue;
 				variants++;
-				memset(model, 0, ml + ps);
-				TRY(ftruncate(fd, 0));
-				TRY(ftruncate(fd, 0x8000 < ml ? 0x8000 : ml));
-				TRY(ftruncate(fd, s1));
-				snprintf(what, sizeof(what), "ftruncate to %#x, then to %#zx%s, write() [%#zx,+%#zx)",
-					 0x8000, s1, pn[pre], off, len);
-				if (s1) {
-					l = s1 < 0xdf ? s1 : 0xdf;
-					fill_rnd(b, l);
-					if ((s = safe_copy(map + (s1 - l), b, l))) {
-						hv_fail(&h, "%s: %s storing inside the shrunk file", what, strsignal(s));
-						continue;
-					}
-					memcpy(model + s1 - l, b, l);
-				}
-				TRY(fsync(fd));
-				if (pre == 1)
-					safe_copy(b, map, (s1 + ps - 1) / ps * ps);
-				if (pre == 2 && hole + 16 < off) {
-					CHECK(pwrite(fd, "H", 1, hole + 8) == 1, "pwrite: %s", en(errno));
-					model[hole + 8] = 'H';
-				}
-				fill_rnd(b, len);
-				CHECK(pwrite(fd, b, len, off) == (ssize_t)len, "pwrite: %s", en(errno));
-				memcpy(model + off, b, len);
-				/* the store that got SIGBUS in mmap.long_lived, then one into every page of the hole */
-				o = 0xae9 < off ? 0xae9 : 0;
-				l = off - o < 0x111b ? off - o : 0x111b;
-				fill_rnd(b, l);
-				if ((s = safe_copy(map + o, b, l))) {
-					hv_fail(&h, "%s: %s storing [%#zx,+%#zx) inside the file (size %#zx)", what,
-						strsignal(s), o, l, s2);
-					continue;
-				}
-				memcpy(model + o, b, l);
-				for (size_t p = s1 & ~(ps - 1); p < off; p += ps) {
-					size_t at = p + ps / 2 < off ? p + ps / 2 : off - 1;
+				for (int fresh = 0; fresh < 2; fresh++) {
+					size_t hole = (s1 + ps) & ~(ps - 1), o, l;
+					unsigned char *mp = map;
+					char what[200], why[500] = "";
+					int s = 0;
 
-					if (at < s1)
-						continue;
-					if ((s = safe_copy(map + at, "S", 1))) {
-						hv_fail(&h, "%s: %s storing at %#zx, in the hole (size %#zx)", what, strsignal(s),
-							at, s2);
+					memset(model, 0, ml + ps);
+					TRY(ftruncate(fd, 0));
+					TRY(ftruncate(fd, 0x8000 < ml ? 0x8000 : ml));
+					TRY(ftruncate(fd, s1));
+					snprintf(what, sizeof(what), "ftruncate to %#x, then to %#zx%s, write() [%#zx,+%#zx)%s",
+						 0x8000, s1, pn[pre], off, len, fresh ? ", new mappings" : "");
+					if (fresh) {
+						mp = mmap(NULL, ml, RW, MAP_SHARED, fd, 0);
+						CHECK(mp != MAP_FAILED, "mmap: %s", en(errno));
+					}
+					if (s1) {
+						l = s1 < 0xdf ? s1 : 0xdf;
+						fill_rnd(b, l);
+						if ((s = safe_copy(mp + (s1 - l), b, l)))
+							snprintf(why, sizeof(why), "%s: %s storing inside the shrunk file", what,
+								 strsignal(s));
+						memcpy(model + s1 - l, b, l);
+					}
+					TRY(fsync(fd));
+					if (!s && pre == 1)
+						safe_copy(b, mp, (s1 + ps - 1) / ps * ps);
+					if (pre == 2 && hole + 16 < off) {
+						CHECK(pwrite(fd, "H", 1, hole + 8) == 1, "pwrite: %s", en(errno));
+						model[hole + 8] = 'H';
+					}
+					fill_rnd(b, len);
+					CHECK(pwrite(fd, b, len, off) == (ssize_t)len, "pwrite: %s", en(errno));
+					memcpy(model + off, b, len);
+					if (fresh) {
+						TRY(msync(mp, ml, MS_SYNC));
+						munmap(mp, ml);
+						mp = mmap(NULL, ml, RW, MAP_SHARED, fd, 0);
+						CHECK(mp != MAP_FAILED, "mmap: %s", en(errno));
+					}
+					/* the store that got SIGBUS in mmap.long_lived, then one into every page of the hole */
+					o = 0xae9 < off ? 0xae9 : 0;
+					l = off - o < 0x111b ? off - o : 0x111b;
+					fill_rnd(b, l);
+					if (!s && (s = safe_copy(mp + o, b, l)))
+						snprintf(why, sizeof(why), "%s: %s storing [%#zx,+%#zx) inside the file (size %#zx)",
+							 what, strsignal(s), o, l, s2);
+					memcpy(model + o, b, l);
+					for (size_t p = s1 & ~(ps - 1); !s && p < off; p += ps) {
+						size_t at = p + ps / 2 < off ? p + ps / 2 : off - 1;
+
+						if (at < s1)
+							continue;
+						if ((s = safe_copy(mp + at, "S", 1)))
+							snprintf(why, sizeof(why), "%s: %s storing at %#zx, in the hole (size %#zx)",
+								 what, strsignal(s), at, s2);
+						model[at] = 'S';
+					}
+					if (!s) {
+						TRY(msync(mp, ml, MS_SYNC));
+						if (read_cmp(fd, model, s2, ml + ps, what) ||
+						    map_check(what, mp, model, (s2 + ps - 1) / ps * ps)) {
+							snprintf(why, sizeof(why), "%s", g_msg);
+							g_msg[0] = 0;
+						}
+					}
+					if (fresh)
+						munmap(mp, ml);
+					if (!why[0]) {
+						soft += fresh;
 						break;
 					}
-					model[at] = 'S';
-				}
-				if (s)
-					continue;
-				TRY(msync(map, ml, MS_SYNC));
-				if (read_cmp(fd, model, s2, ml + ps, what) ||
-				    map_check(what, map, model, (s2 + ps - 1) / ps * ps)) {
-					hv_fail(&h, "%s", g_msg);
-					g_msg[0] = 0;
+					if (fresh) {
+						hv_fail(&h, "%s", why);
+					} else if (!first_soft[0]) {
+						snprintf(first_soft, sizeof(first_soft), "%s", why);
+					}
 				}
 			}
 	munmap(map, ml);
 	if (h.fails)
 		FAIL("%d of %d variants: %s", h.fails, variants, h.list);
 	addmsg("%d variants", variants);
-	return R_PASS;
+	if (soft)
+		SOFT("%d variants worked only through mappings made after the size changes (unspecified for the old "
+		     "one); first: %s", soft, first_soft);
+	DONE();
 }
 
 /* ------------------------------------------------------------ two nodes: sizes */
@@ -743,7 +820,7 @@ static int t_remote_read_after_truncate_regrow(void)
 {
 	size_t ps = g_ps, cap = 512 << 10;
 	unsigned char *model = amalloc(cap + ps), *b = amalloc(cap), *rb = amalloc(cap + ps), *map = NULL;
-	int lf, rf;
+	int lf, rf, soft = 0;
 
 	lf = TRY(open("f", O_RDWR | O_CREAT | O_TRUNC, 0644));
 	rf = TRY(r_open("f", O_RDWR, 0));
@@ -810,17 +887,32 @@ static int t_remote_read_after_truncate_regrow(void)
 		CHECK(d < 0, "%s: node A reads 0x%02x at %ld, want 0x%02x%s", what, rb[d], d, model[d],
 		      (size_t)d >= s1 && (size_t)d < o2 ? " (in the hole between the truncate and the write)" : "");
 		if (mapped) {
-			size_t pend = (s2 + ps - 1) / ps * ps;
-			int s = safe_copy(rb, map, pend < cap ? pend : cap);
+			/* pages wholly below s1 kept their data and end-of-file status: the old mapping must
+			 * show them; beyond, it is unspecified, and a new mapping must */
+			size_t pend = (s2 + ps - 1) / ps * ps, keep = s1 & ~(ps - 1);
+			int s = safe_copy(rb, map, keep);
 
-			CHECK(!s, "%s: node A's mapping: %s inside the file", what, strsignal(s));
-			d = memdiff(rb, model, s2);
-			CHECK(d < 0, "%s: node A's mapping shows 0x%02x at %ld, want 0x%02x", what, rb[d], d, model[d]);
+			CHECK(!s, "%s: node A's mapping: %s inside the file, below the truncate", what, strsignal(s));
+			d = memdiff(rb, model, keep);
+			CHECK(d < 0, "%s: node A's mapping shows 0x%02x at %ld, want 0x%02x (below the truncate)", what,
+			      rb[d], d, model[d]);
+			s = safe_copy(rb + keep, map + keep, (pend < cap ? pend : cap) - keep);
+			d = s ? 0 : memdiff(rb, model, s2);
+			if (s || d >= 0) {
+				snprintf(what + strlen(what), sizeof(what) - strlen(what), "; node A's old mapping %s",
+					 s ? strsignal(s) : "shows other data");
+				if (map_check_fresh(what, lf, model, s2))
+					return R_FAIL;
+				soft++;
+			}
 			munmap(map, cap);
 			map = NULL;
 		}
 	}
-	return R_PASS;
+	if (soft)
+		SOFT("in %d rounds node A's mapping made before node B's truncate and regrowth did not show the new part "
+		     "(unspecified); a new mapping did", soft);
+	DONE();
 }
 
 /* ------------------------------------------------------------ two nodes: lost updates under load */
@@ -888,9 +980,11 @@ static int t_remote_mmap_store_rwrite_race(void)
 #define F(x) "functions/" x ".html"
 
 const struct test race_tests[] = {
-	{ "mmap.pwrite_store_race", t_mmap_pwrite_store_race, 0, "XSH pwrite(), mmap(); XSH 2.9.7", F("pwrite"),
+	{ "mmap.pwrite_store_race", t_mmap_pwrite_store_race, 0, "XSH pwrite(), write() DESCRIPTION, mmap(); XSH 2.9.7",
+	  F("pwrite"),
 	  "Threads pwrite() into the first half and store through a shared mapping into the second half of the same "
-	  "pages (holetest, xfstests generic/344 and 346): every pwrite() and every store is in the file." },
+	  "pages (holetest, xfstests generic/344 and 346): every pwrite() and every store is in the file (read() "
+	  "after msync); the mapping shows the pwrite()s (after msync(MS_INVALIDATE) at the latest)." },
 	{ "mmap.pwrite_store_statx", t_mmap_pwrite_store_statx, T_LINUX, "XSH pwrite(), mmap(); statx(2)",
 	  "man2/statx.2.html",
 	  "The same with another process calling statx(AT_STATX_FORCE_SYNC) on the file all the time, which makes "
@@ -899,17 +993,18 @@ const struct test race_tests[] = {
 	  "man2/open.2.html",
 	  "holetest with the pwrite()s going through an O_DIRECT descriptor (the path every write takes with "
 	  "all-DIO): every O_DIRECT pwrite() and every store is in the file (xfstests generic/344 and 346)." },
-	{ "mmap.shrink_extend_store", t_mmap_shrink_extend_store, 0, "XSH mmap() [SIGBUS], ftruncate(), write()",
+	{ "mmap.shrink_extend_store", t_mmap_shrink_extend_store, 0, "XSH mmap(), ftruncate(), write()",
 	  F("mmap"),
-	  "After the file shrinks under a mapping and a write() beyond EOF grows it again, the mapping takes stores "
-	  "in the hole that write() left without SIGBUS, and they reach the file (fsx mmap.long_lived)." },
+	  "After the file shrinks and a write() beyond EOF grows it again, a mapping takes stores in the hole that "
+	  "write() left without SIGBUS, and they reach the file (fsx mmap.long_lived); one made before the size "
+	  "changes only warns, as its view of those pages is unspecified." },
 	{ "rw.fsx_hole_replay", t_rw_fsx_hole_replay, 0, "XSH write(), read(), ftruncate(), mmap()", F("read"),
 	  "rw.fsx's ops 886 to 905 (seed 2417283525) as they ran: after shrinking and two write()s beyond EOF, "
 	  "read() in the hole returns zeros, never 0 bytes." },
-	{ "rw.extend_hole_read", t_rw_extend_hole_read, 0, "XSH write(), read() DESCRIPTION", F("write"),
+	{ "rw.extend_hole_read", t_rw_extend_hole_read, 0, "XSH write(), read() DESCRIPTION", F("read"),
 	  "After a write() beyond EOF, read() past the old EOF returns the hole's zeros and the new data, never "
 	  "stops at the old EOF, whatever happened to the old EOF page before: a store through a mapping and "
-	  "msync, munmap, a read or a write (fsx rw.fsx)." },
+	  "msync, munmap (the store after fsync at the latest), a read or a write (fsx rw.fsx)." },
 };
 const int n_race_tests = ARRAY_SIZE(race_tests);
 
@@ -918,17 +1013,18 @@ const struct test remote_race_tests[] = {
 	  "XSH pwrite(), mmap(); statx(2)", "man2/statx.2.html",
 	  "holetest on node A while node B calls statx(AT_STATX_FORCE_SYNC) on the file all the time: every "
 	  "pwrite() and every store is in the file, on both nodes." },
-	{ "remote.mmap_pwrite_rwrite", t_remote_mmap_pwrite_rwrite, T_REMOTE, "XSH pwrite(), mmap(), write()",
-	  F("pwrite"),
+	{ "remote.mmap_pwrite_rwrite", t_remote_mmap_pwrite_rwrite, T_REMOTE,
+	  "XSH pwrite(), mmap(), write() DESCRIPTION", F("pwrite"),
 	  "holetest on node A while node B writes another page of the file all the time: every pwrite() and every "
 	  "store is in the file, and node B's write too." },
-	{ "remote.mmap_store_rwrite_race", t_remote_mmap_store_rwrite_race, T_REMOTE, "XSH mmap(), msync(), write()",
-	  F("msync"),
+	{ "remote.mmap_store_rwrite_race", t_remote_mmap_store_rwrite_race, T_REMOTE,
+	  "XSH mmap(), msync(), write() DESCRIPTION", F("msync"),
 	  "Node B writes the start of two pages while node A stores into their middle through its mapping and "
 	  "calls msync, both all the time: neither node's data is lost." },
 	{ "remote.truncate_regrow_read", t_remote_read_after_truncate_regrow, T_REMOTE,
-	  "XSH read(), ftruncate(), fstat()", F("read"),
+	  "XSH read(), ftruncate(), fstat(), mmap()", F("read"),
 	  "After node B truncates a file node A has cached and writes it bigger again (with write() or a mapping), "
-	  "node A sees the new size, the new data and zeros in the hole, with or without fsync or a mapping." },
+	  "node A sees the new size, the new data and zeros in the hole, with or without fsync or a mapping (a "
+	  "mapping made before shows the new part, or else a new one does)." },
 };
 const int n_remote_race_tests = ARRAY_SIZE(remote_race_tests);

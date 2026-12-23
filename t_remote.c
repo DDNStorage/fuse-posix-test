@@ -239,7 +239,14 @@ static int t_remote_truncate_mmap(void)
 	      "node B still reads a page beyond the new EOF through its mapping after node A truncated to %zu (want SIGBUS)%s",
 	      cut, k == 16 && b[0] == 'M' ? ", and sees the old data" : "");
 	CHECK(r_mread(id, cut, b, g_ps - cut) == (ssize_t)(g_ps - cut), "node B mapped read of the EOF page: %s", en(errno));
-	CHECK(first_not(b, 0, g_ps - cut) < 0, "node B's mapping shows stale bytes beyond the EOF node A set");
+	if (first_not(b, 0, g_ps - cut) >= 0) {
+		/* the removed part is unspecified in a mapping made before; a new one is zero-filled */
+		r_munmap(id);
+		id = TRY(r_mmap(rf, g_ps, 0, 0));
+		CHECK(r_mread(id, cut, b, g_ps - cut) == (ssize_t)(g_ps - cut), "node B mapped read: %s", en(errno));
+		CHECK(first_not(b, 0, g_ps - cut) < 0, "node B's new mapping shows stale bytes beyond the EOF node A set");
+		SOFT("node B's old mapping showed the bytes node A's truncate removed (unspecified); a new one is zero");
+	}
 	r_munmap(id);
 
 	TRY(mkfile_c("g", 'N', n));
@@ -251,8 +258,16 @@ static int t_remote_truncate_mmap(void)
 	TRY(r_ftruncate(rf, cut));
 	s = probe_access(p + 2 * g_ps, 0);
 	CHECK(s == SIGBUS, "node A reading a page beyond the EOF node B set: %s (want SIGBUS)", s ? strsignal(s) : "no signal");
-	CHECK(first_not(p + cut, 0, g_ps - cut) < 0, "node A's mapping shows stale bytes beyond the EOF node B set");
-	return R_PASS;
+	if (first_not(p + cut, 0, g_ps - cut) >= 0) {
+		char *q = mmap(NULL, g_ps, PROT_READ, MAP_SHARED, lf, 0);
+
+		CHECK(q != MAP_FAILED, "mmap: %s", en(errno));
+		CHECK(first_not(q + cut, 0, g_ps - cut) < 0, "node A's new mapping shows stale bytes beyond the EOF node B set");
+		munmap(q, g_ps);
+		SOFT("node A's old mapping showed the bytes node B's truncate removed (unspecified); a new one is zero");
+	}
+	munmap(p, n);
+	DONE();
 }
 
 static int t_remote_truncate_vs_dirty(void)
@@ -1085,31 +1100,37 @@ static int t_remote_mmap_remote_write(void)
 	CHECK(pwrite(lf, "LOCAL", 5, 100) == 5, "node A pwrite");
 	CHECK(r_mread(id, 100, b, 5) == 5, "node B mapped read: %s", en(errno));
 	if (memcmp(b, "LOCAL", 5)) {
-		TRY(r_msync(id, MS_INVALIDATE));
+		/* XBD 4.11: in storage after fsync; MS_INVALIDATE then refreshes the mapping */
+		TRY(fsync(lf));
+		TRY(r_msync(id, MS_ASYNC | MS_INVALIDATE));
 		CHECK(r_mread(id, 100, b, 5) == 5, "node B mapped read: %s", en(errno));
 		CHECK(!memcmp(b, "LOCAL", 5),
-		      "node B's mapping still shows stale data after node A's write returned (also after msync(MS_INVALIDATE))");
-		SOFT("node B's mapping showed node A's write only after msync(MS_INVALIDATE)");
+		      "node B's mapping still shows stale data after node A's write (also after node A's fsync and msync(MS_INVALIDATE))");
+		SOFT("node B's mapping showed node A's write only after fsync and msync(MS_INVALIDATE) (POSIX allows this)");
 	}
 	memset(b, 'Z', 10);
 	CHECK(pwrite(lf, b, 10, g_ps - 5) == 10, "node A pwrite");
 	CHECK(r_mread(id, g_ps - 5, b, 10) == 10, "node B mapped read: %s", en(errno));
 	if (first_not(b, 'Z', 10) >= 0) {
-		TRY(r_msync(id, MS_INVALIDATE));
+		TRY(fsync(lf));
+		TRY(r_msync(id, MS_ASYNC | MS_INVALIDATE));
 		CHECK(r_mread(id, g_ps - 5, b, 10) == 10 && first_not(b, 'Z', 10) < 0,
-		      "node B's mapping stale across a page boundary after node A's write");
-		SOFT("node B's mapping needed msync(MS_INVALIDATE) for a write across a page boundary");
+		      "node B's mapping stale across a page boundary after node A's write (also after fsync and msync(MS_INVALIDATE))");
+		SOFT("node B's mapping needed fsync and msync(MS_INVALIDATE) for a write across a page boundary (POSIX allows this)");
 	}
 	p = mmap(NULL, n, PROT_READ, MAP_SHARED, lf, 0);
 	CHECK(p != MAP_FAILED, "mmap: %s", en(errno));
 	CHECK(p[300] == 'a', "node A mapping");
 	CHECK(r_pwrite(rf, "REMOTE", 6, 300) == 6, "node B pwrite: %s", en(errno));
 	if (memcmp(p + 300, "REMOTE", 6)) {
-		msync(p, n, MS_INVALIDATE);
+		TRY(r_fsync(rf));
+		msync(p, n, MS_ASYNC | MS_INVALIDATE);
 		CHECK(!memcmp(p + 300, "REMOTE", 6),
-		      "node A's mapping stale after node B's write returned (also after msync(MS_INVALIDATE))");
-		SOFT("node A's mapping showed node B's write only after msync(MS_INVALIDATE)");
+		      "node A's mapping stale after node B's write (also after node B's fsync and msync(MS_INVALIDATE))");
+		SOFT("node A's mapping showed node B's write only after fsync and msync(MS_INVALIDATE) (POSIX allows this)");
 	}
+	munmap(p, n);
+	r_munmap(id);
 	DONE();
 }
 
@@ -1184,18 +1205,19 @@ static int t_remote_mmap_both(void)
 			CHECK(r_mread(id, 0, view, g_ps) == g_ps, "node B mapped read: %s", en(errno));
 		d = memdiff(view, model, g_ps);
 		if (d >= 0) {
+			/* the store is in storage (msync(MS_SYNC)): MS_INVALIDATE must show it */
 			if (b_stores) {
-				msync(p, g_ps, MS_INVALIDATE);
+				msync(p, g_ps, MS_ASYNC | MS_INVALIDATE);
 				memcpy(view, p, g_ps);
 			} else {
-				r_msync(id, MS_INVALIDATE);
+				r_msync(id, MS_ASYNC | MS_INVALIDATE);
 				CHECK(r_mread(id, 0, view, g_ps) == g_ps, "node B mapped read");
 			}
 			d = memdiff(view, model, g_ps);
 			CHECK(d < 0, "round %d: node %c's mapping shows 0x%02x at %ld, want 0x%02x after node %c's store + msync (also after MS_INVALIDATE)",
 			      i, b_stores ? 'A' : 'B', view[d], d, model[d], b_stores ? 'B' : 'A');
 			if (!g_soft)
-				SOFT("round %d: node %c's mapping needed msync(MS_INVALIDATE) to see node %c's store",
+				SOFT("round %d: node %c's mapping needed msync(MS_INVALIDATE) to see node %c's store (POSIX allows this)",
 				     i, b_stores ? 'A' : 'B', b_stores ? 'B' : 'A');
 		}
 	}
@@ -1811,8 +1833,9 @@ const struct test remote_tests[] = {
 	  "Once a write past EOF returned on one node, st_size and reads on the other node reflect the new size." },
 	{ "remote.truncate_down", t_remote_truncate_down, T_REMOTE, "XSH ftruncate()", F("ftruncate"),
 	  "A truncate on one node is seen by the other at once: no data past the new EOF, zeros after re-extension." },
-	{ "remote.truncate_mmap", t_remote_truncate_mmap, T_REMOTE, "XSH mmap() [SIGBUS], ftruncate()", F("mmap"),
-	  "After a remote truncate, pages beyond EOF in an existing mapping raise SIGBUS and the EOF page tail is zero." },
+	{ "remote.truncate_mmap", t_remote_truncate_mmap, T_REMOTE, "XSH mmap() [SIGBUS], ftruncate()", F("ftruncate"),
+	  "After a remote truncate, pages beyond EOF in an existing mapping raise SIGBUS; the EOF page tail is zero "
+	  "(in a new mapping at the latest: unspecified for the old one)." },
 	{ "remote.truncate_vs_dirty", t_remote_truncate_vs_dirty, T_REMOTE, "XSH ftruncate(), write(); XBD File System Cache", F("ftruncate"),
 	  "A write that returned before a truncate on the other node never reappears (no late writeback of dirty pages)." },
 	{ "remote.write_after_truncate", t_remote_write_after_truncate, T_REMOTE, "XSH ftruncate(), write()", F("ftruncate"),
@@ -1857,8 +1880,10 @@ const struct test remote_tests[] = {
 	  "A write on one node marks st_mtime/st_ctime as seen from the other; both nodes report the same times." },
 	{ "remote.xattr_visible", t_remote_xattr_visible, T_REMOTE | T_LINUX, "xattr(7)", "man7/xattr.7.html",
 	  "Extended attributes set, changed or removed on one node are seen on the other." },
-	{ "remote.mmap_remote_write", t_remote_mmap_remote_write, T_REMOTE, "XSH mmap() MAP_SHARED, msync() MS_INVALIDATE", F("msync"),
-	  "A write() on one node shows up in the other node's existing mapping (after MS_INVALIDATE at the latest)." },
+	{ "remote.mmap_remote_write", t_remote_mmap_remote_write, T_REMOTE,
+	  "XSH mmap() MAP_SHARED, msync() MS_INVALIDATE; XBD 4.11", F("msync"),
+	  "A write() on one node shows up in the other node's existing mapping (after the writer's fsync and "
+	  "msync(MS_INVALIDATE) at the latest)." },
 	{ "remote.mmap_store_remote_read", t_remote_mmap_store_remote_read, T_REMOTE, "XSH msync()", F("msync"),
 	  "A mapped store on one node is visible to read() on the other after msync(MS_SYNC), also on the second round." },
 	{ "remote.mmap_both", t_remote_mmap_both, T_REMOTE, "XSH mmap() MAP_SHARED, msync()", F("msync"),

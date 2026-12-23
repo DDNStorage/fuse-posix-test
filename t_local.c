@@ -984,9 +984,12 @@ static int t_mmap_coherence(void)
 	CHECK(p[100] == 'a', "mapping content");
 	CHECK(pwrite(fd, "WRITE", 5, 100) == 5, "pwrite");
 	if (memcmp(p + 100, "WRITE", 5)) {
-		msync(p, 2 * g_ps, MS_INVALIDATE);
-		CHECK(!memcmp(p + 100, "WRITE", 5), "write() not visible through a MAP_SHARED mapping, even after msync(MS_INVALIDATE)");
-		SOFT("write() visible through the mapping only after msync(MS_INVALIDATE)");
+		/* XBD 4.11: in storage after fsync; MS_INVALIDATE then refreshes the mapping */
+		TRY(fsync(fd));
+		msync(p, 2 * g_ps, MS_ASYNC | MS_INVALIDATE);
+		CHECK(!memcmp(p + 100, "WRITE", 5),
+		      "write() not visible through a MAP_SHARED mapping, even after fsync and msync(MS_INVALIDATE)");
+		SOFT("write() visible through the mapping only after fsync and msync(MS_INVALIDATE) (POSIX allows this)");
 	}
 	memcpy(p + g_ps + 10, "STORE", 5);
 	CHECK(pread(fd, b, 5, g_ps + 10) == 5, "pread");
@@ -994,7 +997,7 @@ static int t_mmap_coherence(void)
 		TRY(msync(p, 2 * g_ps, MS_SYNC));
 		CHECK(pread(fd, b, 5, g_ps + 10) == 5 && !memcmp(b, "STORE", 5),
 		      "store through MAP_SHARED not visible to read() even after msync(MS_SYNC)");
-		SOFT("store through the mapping visible to read() only after msync");
+		SOFT("store through the mapping visible to read() only after msync (POSIX allows this)");
 	}
 	munmap(p, 2 * g_ps);
 	close(fd);
@@ -1007,6 +1010,7 @@ static int eof_zero_case(const char *name, bool do_msync, bool extend_by_write)
 {
 	size_t sz = g_ps / 2 + 3;
 	char *b = malloc(g_ps), *p;
+	struct stat st;
 	long d;
 	int fd;
 
@@ -1019,6 +1023,9 @@ static int eof_zero_case(const char *name, bool do_msync, bool extend_by_write)
 	p[sz + 10] = 'Q';
 	if (do_msync)
 		TRY(msync(p, g_ps, MS_SYNC));
+	TRY(fstat(fd, &st));
+	CHECK(st.st_size == (off_t)sz, "a store beyond EOF through a mapping%s changed the size to %lld, want %zu",
+	      do_msync ? " (then msync)" : "", (long long)st.st_size, sz);
 	munmap(p, g_ps);
 	if (extend_by_write)
 		CHECK(pwrite(fd, "E", 1, g_ps - 1) == 1, "pwrite");
@@ -1073,8 +1080,18 @@ static int t_mmap_sigbus(void)
 	TRY(ftruncate(fd, 100));
 	s = probe_access(p + 2 * g_ps, 0);
 	CHECK(s == SIGBUS, "after truncate, reading a page beyond EOF: %s", s ? strsignal(s) : "no signal");
-	CHECK(first_not(p + 100, 0, g_ps - 100) < 0, "partial page not zeroed after truncate");
-	return R_PASS;
+	if (first_not(p + 100, 0, g_ps - 100) >= 0) {
+		/* the removed part of a mapped file is unspecified; a new mapping is zero-filled */
+		char *q = mmap(NULL, g_ps, PROT_READ, MAP_SHARED, fd, 0);
+
+		CHECK(q != MAP_FAILED, "mmap: %s", en(errno));
+		CHECK(first_not(q + 100, 0, g_ps - 100) < 0, "partial page beyond EOF not zero-filled in a new mapping");
+		munmap(q, g_ps);
+		SOFT("the old mapping's partial page beyond the new EOF still shows the removed bytes (unspecified)");
+	}
+	munmap(p, 3 * g_ps);
+	close(fd);
+	DONE();
 }
 
 static int t_mmap_private(void)
@@ -1097,13 +1114,29 @@ static int t_mmap_private(void)
 
 static int t_mmap_times(void)
 {
+	struct timespec ts[2] = { { time(NULL) - 3 * 86400, 0 }, { 0, UTIME_OMIT } };
 	struct stat a, b, c;
-	char *p;
+	char *p, ch;
 	int fd;
 
-	TRY(mkfile_c("f", 'm', g_ps));
+	if (!g_noatime) {
+		/* atime 3 days old, so relatime updates it too */
+		TRY(mkfile_c("r", 'r', g_ps));
+		TRY(utimensat(AT_FDCWD, "r", ts, 0));
+		TRY(stat("r", &a));
+		fd = TRY(open("r", O_RDONLY));
+		p = mmap(NULL, g_ps, PROT_READ, MAP_SHARED, fd, 0);
+		CHECK(p != MAP_FAILED, "mmap: %s", en(errno));
+		close(fd);
+		ch = *(volatile char *)p;
+		CHECK(ch == 'r', "mapping content");
+		munmap(p, g_ps);
+		TRY(stat("r", &b));
+		CHECK(tscmp(b.st_atim, a.st_atim) > 0, "a read reference through a mapping did not mark st_atime");
+	}
+	TRY(mkfile_c("f", 'm', 2 * g_ps));
 	fd = TRY(open("f", O_RDWR));
-	p = mmap(NULL, g_ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	p = mmap(NULL, 2 * g_ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	CHECK(p != MAP_FAILED, "mmap: %s", en(errno));
 	TRY(fstat(fd, &a));
 	tsleep();
@@ -1113,11 +1146,19 @@ static int t_mmap_times(void)
 	TS_NEWER(a, b, st_mtim, "store + msync(MS_SYNC)");
 	TS_NEWER(a, b, st_ctim, "store + msync(MS_SYNC)");
 	tsleep();
+	p[g_ps] = 'A';
+	TRY(msync(p + g_ps, g_ps, MS_ASYNC));
+	TRY(fstat(fd, &c));
+	TS_NEWER(b, c, st_mtim, "store + msync(MS_ASYNC)");
+	TS_NEWER(b, c, st_ctim, "store + msync(MS_ASYNC)");
+	b = c;
+	tsleep();
 	p[1] = 'Y';
 	TRY(msync(p, g_ps, MS_SYNC));
 	TRY(fstat(fd, &c));
 	TS_NEWER(b, c, st_mtim, "second store after writeback + msync");
 	TS_NEWER(b, c, st_ctim, "second store after writeback + msync");
+	munmap(p, 2 * g_ps);
 	return R_PASS;
 }
 
@@ -2548,18 +2589,22 @@ const struct test local_tests[] = {
 	  "Directory: EISDIR; negative length or a FIFO: EINVAL; fd not open for writing: EBADF or EINVAL; a failed call leaves the file." },
 	{ "trunc.times", t_trunc_times, 0, "XSH ftruncate(), truncate()", F("ftruncate"),
 	  "Every successful truncate()/ftruncate() marks st_mtime and st_ctime, also without a size change (Linux truncate(): only with one, WARN)." },
-	{ "mmap.coherence", t_mmap_coherence, 0, "XSH mmap() MAP_SHARED, msync()", F("mmap"),
-	  "Stores through MAP_SHARED change the file; write() is visible through the mapping (after MS_INVALIDATE at the latest)." },
+	{ "mmap.coherence", t_mmap_coherence, 0, "XSH mmap() MAP_SHARED, msync(); XBD 4.11", F("mmap"),
+	  "Stores through MAP_SHARED reach read() (after msync at the latest); write() is visible through the mapping "
+	  "(after fsync and msync(MS_INVALIDATE) at the latest)." },
 	{ "mmap.eof_zero", t_mmap_eof_zero, 0, "XSH mmap() DESCRIPTION, ftruncate()", F("mmap"),
-	  "The partial page at EOF is zero-filled and modified bytes beyond EOF are never written out." },
+	  "The partial page at EOF is zero-filled, a store beyond EOF does not change the size, and modified bytes "
+	  "beyond EOF are never written out (the extended part reads as zeros)." },
 	{ "mmap.eof_zero_nosync", t_mmap_eof_zero_nosync, 0, "XSH mmap(), ftruncate()", F("mmap"),
 	  "Bytes stored beyond EOF through a mapping must not appear when the file is extended (no msync in between)." },
-	{ "mmap.sigbus", t_mmap_sigbus, 0, "XSH mmap() DESCRIPTION [SIGBUS]", F("mmap"),
-	  "References to whole pages beyond the end of the object raise SIGBUS, also after a truncate." },
-	{ "mmap.private", t_mmap_private, 0, "XSH mmap() MAP_PRIVATE", F("mmap"),
+	{ "mmap.sigbus", t_mmap_sigbus, 0, "XSH mmap() DESCRIPTION, ftruncate(); XSH 2.8.3.3", F("mmap"),
+	  "References to whole pages beyond the end of the object raise SIGBUS, also after a truncate; a new mapping "
+	  "of the truncated file is zero beyond EOF." },
+	{ "mmap.private", t_mmap_private, 0, "XSH mmap() MAP_PRIVATE, msync()", F("mmap"),
 	  "Stores to a MAP_PRIVATE mapping do not change the underlying file." },
-	{ "mmap.times", t_mmap_times, 0, "XSH mmap() DESCRIPTION", F("mmap"),
-	  "A store to MAP_SHARED|PROT_WRITE marks st_mtime and st_ctime by the next msync(MS_SYNC)." },
+	{ "mmap.times", t_mmap_times, 0, "XSH mmap() DESCRIPTION; XBD 4.12", F("mmap"),
+	  "A read reference through a mapping marks st_atime; a store to MAP_SHARED|PROT_WRITE marks st_mtime and "
+	  "st_ctime by the next msync(MS_SYNC) or msync(MS_ASYNC)." },
 	{ "stat.basic", t_stat_basic, 0, "XSH stat(), fstat(), lstat(); XBD <sys/stat.h>", F("stat"),
 	  "st_size, st_mode, st_nlink, st_ino, st_dev are consistent; a symlink's st_size is its target length and st_nlink 1." },
 	{ "stat.readdir_ino", t_stat_readdir_ino, 0, "XSH readdir(); XBD <dirent.h> d_ino", F("readdir"),

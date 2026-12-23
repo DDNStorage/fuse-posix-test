@@ -169,6 +169,14 @@ meets it on the way, it WARNs with a pointer and goes on: remote.mmap_long_lived
 WARNs about a missing SIGBUS beyond EOF after the other node shrank the file,
 which remote.truncate_mmap FAILs.
 
+Mappings are held to what POSIX promises them.  A store reaches read() and
+the other node after msync(); a write() shows in an existing mapping after
+the writer's fsync() (XBD 4.11) and msync(MS_INVALIDATE).  Visible only at
+that point is a WARN, not visible then a FAIL.  What a mapping shows of a
+part the file gained or lost after mmap() is unspecified, except SIGBUS on
+whole pages ftruncate() discarded: there the old mapping only WARNs, and a
+new mapping must show the file.
+
 Useful options:
     -f remote,mmap    run only tests whose name contains a word
     -x fsx            skip tests

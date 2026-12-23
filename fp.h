@@ -256,6 +256,11 @@ int map_check(const char *what, const unsigned char *map, const unsigned char *m
 int read_cmp(int fd, const unsigned char *model, size_t size, size_t cap, const char *what);
 int r_read_cmp(int rf, const unsigned char *model, size_t size, size_t cap, const char *what);
 
+/* t_mmap.c helpers shared with t_race.c: what POSIX promises a mapping */
+int map_check_inval(const char *what, unsigned char *map, size_t mlen, const unsigned char *model, size_t len,
+		    int lfd, int rfd);
+int map_check_fresh(const char *what, int fd, const unsigned char *model, size_t len);
+
 /* ------------------------------------------------------------ peer */
 
 int peer_connect(const char *spec, const char *rbin);
