@@ -1460,7 +1460,6 @@ int peer_hello(char *info, size_t len)
 		return -1;
 	}
 	g_peer_id.dev = r.v[5];
-	g_peer_id.fstype = r.v[3];
 	g_peer_id.euid = r.v[1];
 	g_peer_id.boot[0] = r.v[6];
 	g_peer_id.boot[1] = r.v[7];

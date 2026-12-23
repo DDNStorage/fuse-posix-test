@@ -136,11 +136,11 @@ Locks (t_lock.c):
                interact, as on NFS), EINTR, any open mode [Linux]
 
     l_pid is compared with a process ID only when the caller and the holder
-    run on one node.  l_pid -1 for OFD-owned locks is checked everywhere, and
-    a wrong l_pid fails without stopping the test.  With server-side locks the
-    FUSE kernel module cannot pass -1 to F_GETLK and reports -1 for every lock
-    to F_OFD_GETLK: on a FUSE mount (both nodes, for remote.*) those two cases
-    are a WARN, since no FUSE file system can get them right.
+    run on one node.  l_pid -1 for OFD-owned locks is checked everywhere.  A
+    wrong l_pid fails without stopping the test, on every file system.  With
+    server-side locks the FUSE kernel module cannot pass -1 to F_GETLK and
+    reports -1 for every lock to F_OFD_GETLK, so getlk, many and model FAIL
+    there.
     Blocking calls on node B end after 15 s by a signal at the latest; a
     FUSE server that ignores FUSE_INTERRUPT fails the test instead.
 

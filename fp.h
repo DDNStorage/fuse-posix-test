@@ -263,10 +263,8 @@ int peer_connect(const char *spec, const char *rbin);
 struct peer_id {
 	uint64_t boot[2];
 	uint64_t dev;
-	uint64_t fstype;	/* statfs f_type */
 	uid_t euid;
 };
-#define FP_FUSE_MAGIC 0x65735546
 extern struct peer_id g_peer_id;
 /* node B's CLOCK_REALTIME minus node A's, and its uncertainty, in seconds (peer_clock()) */
 extern double g_clock_off, g_clock_err;

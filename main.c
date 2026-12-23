@@ -269,7 +269,7 @@ static void list_tests(void)
 static const char *fs_name(long magic)
 {
 	switch ((unsigned long)magic) {
-	case FP_FUSE_MAGIC: return "fuse";
+	case 0x65735546: return "fuse";
 	case 0x01021994: return "tmpfs";
 	case 0xEF53: return "ext2/3/4";
 	case 0x58465342: return "xfs";
