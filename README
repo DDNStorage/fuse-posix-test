@@ -156,7 +156,9 @@ Results:
     PASS  conforms
     FAIL  violates the cited requirement
     WARN  allowed by POSIX or a documented Linux deviation, but notable
-          (e.g. visible only after msync, torn large reads)
+          (e.g. visible only after msync); also torn large reads, which
+          XSH 2.9.7 forbids but local Linux file systems (ext4, tmpfs)
+          show too
     SKIP  needs root, a peer, or a feature the fs lacks
 
 FAIL and WARN print the requirement and the POSIX (or man7 for [Linux]

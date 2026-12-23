@@ -22,7 +22,7 @@ static int t_open_excl(void)
 	close(TRY(open("f", O_CREAT | O_EXCL | O_WRONLY, 0644)));
 	EXPECT_ERR(open("f", O_CREAT | O_EXCL | O_WRONLY, 0644), EEXIST);
 	TRY(mkdir("d", 0755));
-	EXPECT_ERR(open("d", O_CREAT | O_EXCL | O_RDONLY, 0644), EEXIST);
+	EXPECT_ERR(open("d", O_CREAT | O_EXCL | O_RDONLY, 0644), EEXIST, EISDIR);	/* both apply: XSH 2.3 */
 	TRY(symlink("dangling", "l"));
 	EXPECT_ERR(open("l", O_CREAT | O_EXCL | O_WRONLY, 0644), EEXIST);
 	CHECK(lstat("dangling", &st) < 0, "O_CREAT|O_EXCL on a dangling symlink created its target");
@@ -67,11 +67,15 @@ static int t_open_trunc(void)
 	int fd;
 
 	TRY(mkfile_c("f", 'x', 10000));
+	TRY(chmod("f", 0640));
 	TRY(stat("f", &a));
 	tsleep();
 	fd = TRY(open("f", O_WRONLY | O_TRUNC));
 	TRY(fstat(fd, &b));
 	CHECK(b.st_size == 0, "size %lld after O_TRUNC", (long long)b.st_size);
+	CHECK((b.st_mode & 07777) == 0640 && b.st_uid == a.st_uid && b.st_gid == a.st_gid,
+	      "open(O_TRUNC) changed mode or owner: %o %u:%u, was %o %u:%u", b.st_mode & 07777, b.st_uid, b.st_gid,
+	      a.st_mode & 07777, a.st_uid, a.st_gid);
 	TS_NEWER(a, b, st_mtim, "open(O_TRUNC)");
 	TS_NEWER(a, b, st_ctim, "open(O_TRUNC)");
 	close(fd);
@@ -177,9 +181,13 @@ static int t_open_dir_write(void)
 	EXPECT_ERR(open("d", O_WRONLY), EISDIR);
 	EXPECT_ERR(open("d", O_RDWR), EISDIR);
 	fd = TRY(open("d", O_RDONLY));
-	EXPECT_ERR(read(fd, b, sizeof(b)), EISDIR);
+	errno = 0;
+	if (read(fd, b, sizeof(b)) >= 0)
+		SOFT("read() of a directory succeeded (allowed where the implementation lets directories be read)");
+	else
+		CHECK(errno == EISDIR, "read() of a directory failed with %s, want EISDIR", en(errno));
 	EXPECT_ERR(write(fd, b, 1), EBADF);
-	return R_PASS;
+	DONE();
 }
 
 static int t_open_flags(void)
@@ -199,28 +207,91 @@ static int t_open_flags(void)
 
 static int t_open_nametoolong(void)
 {
-	long nm = pathconf(".", _PC_NAME_MAX);
 	struct stat st;
+	long nm;
 	char *n;
 	int fd;
 
-	if (pathconf(".", _PC_NO_TRUNC) == 0)
-		SKIP("_PC_NO_TRUNC is 0: long names are truncated");
-	if (nm <= 0 || nm > 4000) {
-		SOFT("pathconf(_PC_NAME_MAX) = %ld, using 255", nm);
-		nm = 255;
-	}
+	/* _POSIX_NO_TRUNC is mandatory in POSIX.1-2024: a longer component is always an error */
+	errno = 0;
+	nm = pathconf(".", _PC_NAME_MAX);
+	if (nm == -1 && !errno)
+		SKIP("pathconf(_PC_NAME_MAX): no limit");
+	CHECK(nm > 0, "pathconf(_PC_NAME_MAX): %s", en(errno));
+	if (nm > 4000)
+		SKIP("NAME_MAX is %ld: too long to test", nm);
 	n = malloc(nm + 2);
 	memset(n, 'n', nm + 1);
 	n[nm + 1] = 0;
 	EXPECT_ERR(open(n, O_CREAT | O_WRONLY, 0644), ENAMETOOLONG);
-	EXPECT_ERR(stat(n, &st), ENAMETOOLONG);
+	EXPECT_ERR(stat(n, &st), ENAMETOOLONG, ENOENT);	/* it does not exist either: XSH 2.3 */
 	EXPECT_ERR(mkdir(n, 0755), ENAMETOOLONG);
 	n[nm] = 0;
 	fd = open(n, O_CREAT | O_WRONLY, 0644);
 	CHECK(fd >= 0, "a name of exactly NAME_MAX (%ld) bytes was rejected: %s", nm, en(errno));
 	close(fd);
 	DONE();
+}
+
+/*
+ * O_CREAT and a trailing slash (Issue 8): ENOENT or ENOTDIR, ENOENT not if
+ * the name without the slash exists; nothing is created.  Linux's VFS gives
+ * EISDIR for every such path, on every file system.
+ */
+static int t_open_creat_slash(void)
+{
+	static const char *const p[] = { "new/", "f/", "d/" };
+	struct stat st;
+
+	TRY(mkfile("f", "x", 1));
+	TRY(mkdir("d", 0755));
+	for (unsigned i = 0; i < ARRAY_SIZE(p); i++) {
+		int fd;
+
+		errno = 0;
+		fd = open(p[i], O_CREAT | O_WRONLY, 0644);
+		CHECK(fd < 0, "open(\"%s\", O_CREAT) succeeded", p[i]);
+		if (errno == EISDIR) {
+			SOFT("open(\"%s\", O_CREAT) fails with EISDIR (Linux VFS; POSIX: %s)", p[i],
+			     i ? "ENOTDIR" : "ENOENT or ENOTDIR");
+			continue;
+		}
+		CHECK(errno == ENOTDIR || (i == 0 && errno == ENOENT), "open(\"%s\", O_CREAT) failed with %s, want %s",
+		      p[i], en(errno), i ? "ENOTDIR (the name without the slash exists)" : "ENOENT or ENOTDIR");
+	}
+	CHECK(lstat("new", &st) < 0, "a failed open(\"new/\", O_CREAT) created \"new\"");
+	DONE();
+}
+
+/*
+ * Issue 8: a name that is not a portable filename may be refused with
+ * EILSEQ; any other error is wrong, and a refused name must not exist.
+ */
+static int t_open_eilseq(void)
+{
+	static const char *const nm[] = { "a\nb", "\xff\xfe", "caf\xc3\xa9" };
+	struct stat st;
+
+	for (unsigned i = 0; i < ARRAY_SIZE(nm); i++) {
+		char d[16];
+		int fd;
+
+		errno = 0;
+		fd = open(nm[i], O_CREAT | O_EXCL | O_WRONLY, 0644);
+		if (fd >= 0) {
+			close(fd);
+			CHECK(!lstat(nm[i], &st), "created name %u cannot be found again: %s", i, en(errno));
+		} else {
+			CHECK(errno == EILSEQ, "open(O_CREAT) of name %u (not a portable filename) failed with %s, want EILSEQ or success",
+			      i, en(errno));
+			CHECK(lstat(nm[i], &st) < 0, "open(O_CREAT) of name %u failed but created it", i);
+		}
+		snprintf(d, sizeof(d), "%s.d", nm[i]);
+		errno = 0;
+		if (mkdir(d, 0755))
+			CHECK(errno == EILSEQ, "mkdir of name %u failed with %s, want EILSEQ or success", i, en(errno));
+	}
+	return R_PASS;
 }
 
 static int t_perm_eacces(void)
@@ -303,6 +374,7 @@ static int t_rw_eof(void)
 	CHECK(read(fd, b, 10) == 0, "read at EOF did not return 0");
 	CHECK(read(fd, b, 0) == 0, "read of 0 bytes did not return 0");
 	EXPECT_ERR(pread(fd, b, 1, -1), EINVAL);
+	CHECK(lseek(fd, 0, SEEK_CUR) == 1000, "a failed pread() moved the file offset");
 	return R_PASS;
 }
 
@@ -329,6 +401,8 @@ static int t_rw_offsets(void)
 	EXPECT_ERR(lseek(fd, -1, SEEK_SET), EINVAL);
 	EXPECT_ERR(lseek(fd, -1000, SEEK_END), EINVAL);
 	EXPECT_ERR(lseek(fd, 0, 12345), EINVAL);
+	CHECK(lseek(fd, 0, SEEK_CUR) == 7, "a failed lseek() moved the file offset to %lld",
+	      (long long)lseek(fd, 0, SEEK_CUR));
 	CHECK(lseek(fd, 1 << 20, SEEK_SET) == 1 << 20, "lseek past EOF");
 	TRY(fstat(fd, &st));
 	CHECK(st.st_size == 102, "lseek past EOF changed the size to %lld", (long long)st.st_size);
@@ -412,8 +486,10 @@ static int t_rw_large_offset(void)
 
 	fd = TRY(open("f", O_CREAT | O_RDWR | O_TRUNC, 0644));
 	k = pwrite(fd, "END", 3, off);
-	if (k < 0 && (errno == EFBIG || errno == EINVAL))
-		SKIP("5 GiB offset rejected: %s", en(errno));
+	if (k < 0 && errno == EFBIG)
+		SKIP("5 GiB offset rejected: EFBIG");
+	CHECK(k >= 0 || errno != EINVAL,
+	      "pwrite at 5 GiB failed with EINVAL; EINVAL is for a negative offset, EFBIG for one beyond the maximum file size");
 	CHECK(k == 3, "pwrite at 5 GiB: %s", k < 0 ? en(errno) : "short");
 	TRY(fstat(fd, &st));
 	CHECK(st.st_size == off + 3, "size %lld, want %lld", (long long)st.st_size, (long long)off + 3);
@@ -553,14 +629,16 @@ static int t_rw_atomic_overlap(void)
 	}
 	fd = TRY(open("f", O_RDONLY));
 	while (waitpid(p, &s, WNOHANG) == 0) {
-		CHECK(pread_full(fd, r, n, 0) == (ssize_t)n, "short read");
+		ssize_t k = pread(fd, r, n, 0);	/* one call: a mix across two calls is allowed */
+
+		CHECK(k > 0, "read: %s", k ? en(errno) : "EOF");
 		reads++;
-		if (first_not(r, r[0], n) >= 0)
+		if (k == (ssize_t)n && first_not(r, r[0], n) >= 0)
 			torn++;
 	}
 	CHECK(WIFEXITED(s) && !WEXITSTATUS(s), "writer failed");
 	if (torn)
-		SOFT("%ld of %ld reads saw parts of two different 1 MiB writes (local ext4/btrfs tear too)",
+		SOFT("%ld of %ld reads saw parts of two different 1 MiB writes: XSH 2.9.7 requires read() and write() to be atomic with respect to each other (ext4 and tmpfs tear too)",
 		     torn, reads);
 	DONE();
 }
@@ -579,6 +657,14 @@ static int t_rw_vectored(void)
 	CHECK(readv(fd, rv, 3) == 5006, "readv did not read 5006 bytes");
 	CHECK(!memcmp(r1, "ab", 2) && r2[0] == 'c' && first_not(r2 + 1, 'x', 4999) < 0 &&
 	      !memcmp(r3, "xend", 4), "readv data does not match the writev data");
+	{
+		struct iovec z[2] = { { big, 0 }, { big, 0 } };
+		struct stat st;
+
+		CHECK(writev(fd, z, 2) == 0, "writev with all iov_len 0 did not return 0: %s", en(errno));
+		TRY(fstat(fd, &st));
+		CHECK(st.st_size == 5006, "writev with all iov_len 0 changed the size to %lld", (long long)st.st_size);
+	}
 	return R_PASS;
 }
 
@@ -609,6 +695,22 @@ static int t_rw_unlink_open(void)
 	      en(errno));
 	CHECK(pread(fd, b, 3, 0) == 3, "unlinked file unreadable after its directory was removed");
 	close(fd);
+	/* Issue 8: a memory mapping is a reference that keeps the file too */
+	{
+		char *p;
+
+		TRY(mkfile_c("m", 'm', g_ps));
+		fd = TRY(open("m", O_RDWR));
+		p = mmap(NULL, g_ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		CHECK(p != MAP_FAILED, "mmap: %s", en(errno));
+		TRY(close(fd));
+		TRY(unlink("m"));
+		CHECK(first_not(p, 'm', g_ps) < 0, "mapping of a closed and unlinked file lost its data");
+		memcpy(p + 10, "kept", 4);
+		CHECK(!memcmp(p + 10, "kept", 4) && p[0] == 'm' && p[g_ps - 1] == 'm',
+		      "store through the mapping of a closed and unlinked file lost");
+		munmap(p, g_ps);
+	}
 	DONE();
 }
 
@@ -634,23 +736,36 @@ static int t_rw_rename_over_open(void)
 static int t_rw_fsync(void)
 {
 	int fd, ro, dfd, s;
+	long sio;
 
 	fd = TRY(open("f", O_CREAT | O_RDWR | O_TRUNC, 0644));
 	CHECK(write(fd, "sync", 4) == 4, "write");
 	TRY(fsync(fd));
-	TRY(fdatasync(fd));
+	/* fdatasync() and O_DSYNC are [SIO]: EINVAL where the file does not support synchronized I/O */
+	sio = fpathconf(fd, _PC_SYNC_IO);
+	if (fdatasync(fd)) {
+		CHECK(errno == EINVAL && sio == -1, "fdatasync: %s (_PC_SYNC_IO %ld)", en(errno), sio);
+		SOFT("fdatasync: EINVAL, synchronized I/O not supported for this file");
+	}
 	ro = TRY(open("f", O_RDONLY));
 	if (fsync(ro))
 		SOFT("fsync on an O_RDONLY descriptor failed: %s", en(errno));
 	dfd = TRY(open(".", O_RDONLY | O_DIRECTORY));
-	if (fsync(dfd) && errno != EINVAL)
-		FAIL("fsync on a directory failed: %s", en(errno));
-	s = TRY(open("s", O_CREAT | O_WRONLY | O_SYNC, 0644));
+	if (fsync(dfd)) {
+		CHECK(errno == EINVAL, "fsync on a directory failed: %s", en(errno));
+		SOFT("fsync on a directory: EINVAL (applications use it to make directory entries durable)");
+	}
+	s = TRY(open("s", O_CREAT | O_WRONLY | O_SYNC, 0644));	/* O_SYNC is required even without SIO */
 	CHECK(write(s, "x", 1) == 1, "O_SYNC write: %s", en(errno));
 	CHECK(close(s) == 0, "close: %s", en(errno));
-	s = TRY(open("ds", O_CREAT | O_WRONLY | O_DSYNC, 0644));
-	CHECK(write(s, "x", 1) == 1, "O_DSYNC write: %s", en(errno));
-	CHECK(close(s) == 0, "close: %s", en(errno));
+	s = open("ds", O_CREAT | O_WRONLY | O_DSYNC, 0644);
+	if (s < 0) {
+		CHECK(errno == EINVAL && sio == -1, "open(O_DSYNC): %s (_PC_SYNC_IO %ld)", en(errno), sio);
+		SOFT("open(O_DSYNC): EINVAL, synchronized I/O not supported for this file");
+	} else {
+		CHECK(write(s, "x", 1) == 1, "O_DSYNC write: %s", en(errno));
+		CHECK(close(s) == 0, "close: %s", en(errno));
+	}
 	CHECK(close(fd) == 0, "close after fsync: %s", en(errno));
 	DONE();
 }
@@ -707,7 +822,9 @@ static int t_trunc_extend_zero(void)
 
 	TRY(mkfile_c("f", 'X', 100));
 	fd = TRY(open("f", O_RDWR));
+	TRY(lseek(fd, 50, SEEK_SET));
 	TRY(ftruncate(fd, 10000));
+	CHECK(lseek(fd, 0, SEEK_CUR) == 50, "ftruncate moved the file offset to %lld", (long long)lseek(fd, 0, SEEK_CUR));
 	TRY(fstat(fd, &st));
 	CHECK(st.st_size == 10000, "size %lld after ftruncate up", (long long)st.st_size);
 	CHECK(pread_full(fd, b, 10000, 0) == 10000, "short read");
@@ -743,9 +860,13 @@ static int t_trunc_shrink_extend_zero(void)
 	CHECK(first_not(p, 'Y', n) < 0, "mapping");
 	TRY(ftruncate(fd, 100));
 	TRY(ftruncate(fd, n));
+	CHECK(pread_full(fd, b, n, 0) == (ssize_t)n, "short read");
+	d = first_not(b + g_ps, 0, n - g_ps);	/* whole pages were discarded: zeros */
+	CHECK(d < 0, "stale data at offset %ld after truncate down + up of a mapped file", d + g_ps);
 	d = first_not(p + 100, 0, n - 100);
-	CHECK(d < 0, "mapping shows stale data at offset %ld after truncate down + up", d + 100);
-	return R_PASS;
+	if (d >= 0)
+		SOFT("mapping kept across the size change shows stale data at offset %ld (unspecified, XSH mmap())", d + 100);
+	DONE();
 }
 
 static int t_trunc_shrink_write_beyond(void)
@@ -777,8 +898,15 @@ static int t_trunc_path(void)
 	char b[7000];
 	struct stat st;
 
+	int fd;
+
 	TRY(mkfile_c("f", 'p', 5000));
+	fd = TRY(open("f", O_RDONLY));
+	TRY(lseek(fd, 4000, SEEK_SET));
 	TRY(truncate("f", 123));
+	CHECK(lseek(fd, 0, SEEK_CUR) == 4000, "truncate() moved the offset of an open descriptor to %lld",
+	      (long long)lseek(fd, 0, SEEK_CUR));
+	close(fd);
 	TRY(stat("f", &st));
 	CHECK(st.st_size == 123, "size %lld after truncate(123)", (long long)st.st_size);
 	TRY(truncate("f", 7000));
@@ -791,17 +919,22 @@ static int t_trunc_path(void)
 
 static int t_trunc_errors(void)
 {
+	struct stat st;
 	int fd, ro;
 
 	TRY(mkdir("d", 0755));
 	TRY(mkfile("f", "x", 1));
+	TRY(mkfifo("p", 0644));
 	EXPECT_ERR(truncate("d", 0), EISDIR);
 	EXPECT_ERR(truncate("nonexistent", 0), ENOENT);
 	EXPECT_ERR(truncate("f", -1), EINVAL);
+	EXPECT_ERR(truncate("p", 0), EINVAL);
 	fd = TRY(open("f", O_RDWR));
 	EXPECT_ERR(ftruncate(fd, -1), EINVAL);
 	ro = TRY(open("f", O_RDONLY));
 	EXPECT_ERR(ftruncate(ro, 0), EBADF, EINVAL);
+	TRY(fstat(fd, &st));
+	CHECK(st.st_size == 1, "a failed truncate changed the size to %lld", (long long)st.st_size);
 	return R_PASS;
 }
 
@@ -823,7 +956,18 @@ static int t_trunc_times(void)
 	TRY(stat("f", &c));
 	TS_NEWER(b, c, st_mtim, "truncate");
 	TS_NEWER(b, c, st_ctim, "truncate");
-	return R_PASS;
+	/* the update does not depend on a size change */
+	tsleep();
+	TRY(ftruncate(fd, 2000));
+	TRY(fstat(fd, &a));
+	TS_NEWER(c, a, st_mtim, "ftruncate to the same size");
+	TS_NEWER(c, a, st_ctim, "ftruncate to the same size");
+	tsleep();
+	TRY(truncate("f", 2000));
+	TRY(stat("f", &b));
+	if (!tscmp(a.st_mtim, b.st_mtim) || !tscmp(a.st_ctim, b.st_ctim))
+		SOFT("truncate() to the same size left st_mtime/st_ctime (documented Linux deviation, truncate(2): only if the size changed)");
+	DONE();
 }
 
 /* ------------------------------------------------------------ mmap */
@@ -989,9 +1133,10 @@ static int t_stat_basic(void)
 	fd = TRY(open("f", O_CREAT | O_RDWR | O_TRUNC, 0644));
 	CHECK(write(fd, b, sizeof(b)) == (ssize_t)sizeof(b), "write");
 	TRY(fstat(fd, &st));
-	CHECK(st.st_size == 1234 && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_blksize > 0,
-	      "fstat: size %lld mode %o nlink %lu blksize %ld", (long long)st.st_size, st.st_mode,
-	      (unsigned long)st.st_nlink, (long)st.st_blksize);
+	CHECK(st.st_size == 1234 && S_ISREG(st.st_mode) && st.st_nlink == 1,
+	      "fstat: size %lld mode %o nlink %lu", (long long)st.st_size, st.st_mode, (unsigned long)st.st_nlink);
+	if (st.st_blksize <= 0)	/* XSI, and not among the members that shall be meaningful */
+		SOFT("st_blksize is %ld", (long)st.st_blksize);
 	TRY(stat("f", &s2));
 	CHECK(s2.st_size == 1234 && s2.st_ino == st.st_ino && s2.st_dev == st.st_dev,
 	      "stat by path disagrees with fstat (size %lld ino %llu)", (long long)s2.st_size,
@@ -1000,8 +1145,9 @@ static int t_stat_basic(void)
 	CHECK(S_ISDIR(d.st_mode) && d.st_dev == st.st_dev, "directory st_dev differs from its file's");
 	TRY(symlink("a/longer/target", "l"));
 	TRY(lstat("l", &s2));
-	CHECK(S_ISLNK(s2.st_mode) && s2.st_size == 15, "symlink: lstat mode %o size %lld, want S_IFLNK and 15",
-	      s2.st_mode, (long long)s2.st_size);
+	CHECK(S_ISLNK(s2.st_mode) && s2.st_size == 15 && s2.st_nlink == 1,
+	      "symlink: lstat mode %o size %lld nlink %lu, want S_IFLNK, 15 and 1", s2.st_mode, (long long)s2.st_size,
+	      (unsigned long)s2.st_nlink);
 	TRY(symlink("f", "l2"));
 	TRY(stat("l2", &s2));
 	CHECK(s2.st_ino == st.st_ino, "stat through a symlink did not follow it");
@@ -1029,8 +1175,6 @@ static int t_stat_readdir_ino(void)
 	d = opendir(".");
 	CHECK(d, "opendir: %s", en(errno));
 	while ((de = readdir(d))) {
-		if (!strcmp(de->d_name, ".."))
-			continue;
 		TRY(lstat(de->d_name, &st));
 		if (de->d_ino != st.st_ino && l < sizeof(bad) - 64)
 			l += snprintf(bad + l, sizeof(bad) - l, " %s(d_ino %llu st_ino %llu)", de->d_name,
@@ -1089,6 +1233,11 @@ static int t_stat_nlink(void)
 	TRY(rename("h", "f"));
 	TRY(stat("f", &st));
 	CHECK(st.st_nlink == 2, "rename between two links changed nlink to %lu", (unsigned long)st.st_nlink);
+	TRY(unlink("f"));
+	TRY(unlink("h"));
+	TRY(fstat(fd, &st));
+	CHECK(st.st_nlink == 0, "fstat nlink %lu of an open file after its last name was removed, want 0 (renamed to a hidden name?)",
+	      (unsigned long)st.st_nlink);
 	return R_PASS;
 }
 
@@ -1127,8 +1276,14 @@ static int t_stat_statvfs(void)
 	TRY(statvfs(".", &v));
 	fd = TRY(open(".", O_RDONLY | O_DIRECTORY));
 	TRY(fstatvfs(fd, &fv));
-	CHECK(v.f_bsize > 0 || v.f_frsize > 0, "f_bsize and f_frsize are 0");
-	CHECK(v.f_namemax >= 14, "f_namemax %lu < _POSIX_NAME_MAX", v.f_namemax);
+	/* whether every member is meaningful on every file system is unspecified */
+	if (!v.f_bsize && !v.f_frsize)
+		SOFT("f_bsize and f_frsize are 0");
+	if (v.f_namemax < 14)
+		SOFT("f_namemax %lu < _POSIX_NAME_MAX", v.f_namemax);
+	if (fv.f_fsid != v.f_fsid || fv.f_namemax != v.f_namemax || fv.f_frsize != v.f_frsize)
+		SOFT("fstatvfs and statvfs of the same directory disagree (fsid %lx/%lx, namemax %lu/%lu)",
+		     fv.f_fsid, v.f_fsid, fv.f_namemax, v.f_namemax);
 	if (v.f_bfree > v.f_blocks || v.f_bavail > v.f_blocks)
 		SOFT("f_bfree %llu / f_bavail %llu exceed f_blocks %llu", (unsigned long long)v.f_bfree,
 		     (unsigned long long)v.f_bavail, (unsigned long long)v.f_blocks);
@@ -1154,7 +1309,9 @@ static int t_time_create(void)
 	TS_NEWER(pa, pb, st_mtim, "parent after creat");
 	TS_NEWER(pa, pb, st_ctim, "parent after creat");
 	TRY(stat("f", &f));
-	CHECK(f.st_mtim.tv_sec > 0 && f.st_ctim.tv_sec > 0 && f.st_atim.tv_sec > 0, "new file has a zero timestamp");
+	CHECK(tscmp(f.st_atim, pa.st_mtim) > 0 && tscmp(f.st_mtim, pa.st_mtim) > 0 && tscmp(f.st_ctim, pa.st_mtim) > 0,
+	      "new file's times (atime " TSF ", mtime " TSF ", ctime " TSF ") are not after the parent's mtime " TSF " from before the create",
+	      TSA(f.st_atim), TSA(f.st_mtim), TSA(f.st_ctim), TSA(pa.st_mtim));
 	if (llabs((long long)f.st_mtim.tv_sec - (long long)pb.st_mtim.tv_sec) > 1)
 		SOFT("new file mtime and its parent's mtime are %lld s apart",
 		     (long long)f.st_mtim.tv_sec - (long long)pb.st_mtim.tv_sec);
@@ -1199,9 +1356,8 @@ static int t_time_read_atime(void)
 	CHECK(read(fd, &c, 1) == 1, "read");
 	close(fd);
 	TRY(stat("f", &b));
-	if (tscmp(b.st_atim, a.st_atim) <= 0)
-		SOFT("read() did not update st_atime (3 days old, so relatime would update it)");
-	DONE();
+	CHECK(tscmp(b.st_atim, a.st_atim) > 0, "read() did not update st_atime (3 days old, so relatime would update it)");
+	return R_PASS;
 }
 
 static int t_time_chmod_chown(void)
@@ -1214,14 +1370,16 @@ static int t_time_chmod_chown(void)
 	TRY(chmod("f", 0600));
 	TRY(stat("f", &b));
 	TS_NEWER(a, b, st_ctim, "chmod");
-	TS_SAME(a, b, st_mtim, "chmod");
+	if (tscmp(a.st_mtim, b.st_mtim))
+		SOFT("chmod changed st_mtime (XBD File Times Update: allowed only if documented)");
 	a = b;
 	tsleep();
 	TRY(chown("f", geteuid(), getegid()));
 	TRY(stat("f", &b));
 	TS_NEWER(a, b, st_ctim, "chown to the same owner");
-	TS_SAME(a, b, st_mtim, "chown");
-	return R_PASS;
+	if (tscmp(a.st_mtim, b.st_mtim))
+		SOFT("chown changed st_mtime (XBD File Times Update: allowed only if documented)");
+	DONE();
 }
 
 static int t_time_link_unlink(void)
@@ -1272,19 +1430,26 @@ static int t_time_rename(void)
 	TRY(rename("b/f", "b/g"));
 	TRY(stat("b", &b2));
 	TS_NEWER(b1, b2, st_mtim, "rename within one directory");
+	TS_NEWER(b1, b2, st_ctim, "rename within one directory");
 	return R_PASS;
 }
 
 static int t_time_mkdir_rmdir_symlink(void)
 {
-	struct stat a, b;
+	struct stat a, b, n;
 
+#define NEW_TIMES(what) CHECK(tscmp(n.st_atim, a.st_mtim) > 0 && tscmp(n.st_mtim, a.st_mtim) > 0 &&		\
+			      tscmp(n.st_ctim, a.st_mtim) > 0,							\
+			      "%s: the new object's times (" TSF ", " TSF ", " TSF ") are not after the parent's mtime " TSF " from before", \
+			      what, TSA(n.st_atim), TSA(n.st_mtim), TSA(n.st_ctim), TSA(a.st_mtim))
 	TRY(stat(".", &a));
 	tsleep();
 	TRY(mkdir("d", 0755));
 	TRY(stat(".", &b));
 	TS_NEWER(a, b, st_mtim, "mkdir");
 	TS_NEWER(a, b, st_ctim, "mkdir");
+	TRY(stat("d", &n));
+	NEW_TIMES("mkdir");
 	a = b;
 	tsleep();
 	TRY(rmdir("d"));
@@ -1296,11 +1461,18 @@ static int t_time_mkdir_rmdir_symlink(void)
 	TRY(symlink("x", "l"));
 	TRY(stat(".", &b));
 	TS_NEWER(a, b, st_mtim, "symlink");
+	TS_NEWER(a, b, st_ctim, "symlink");
+	TRY(lstat("l", &n));
+	NEW_TIMES("symlink");
 	a = b;
 	tsleep();
 	TRY(mkfifo("p", 0644));
 	TRY(stat(".", &b));
 	TS_NEWER(a, b, st_mtim, "mkfifo");
+	TS_NEWER(a, b, st_ctim, "mkfifo");
+	TRY(stat("p", &n));
+	NEW_TIMES("mkfifo");
+#undef NEW_TIMES
 	return R_PASS;
 }
 
@@ -1337,6 +1509,16 @@ static int t_time_utimens(void)
 		SOFT("UTIME_NOW atime is %lld s away from the local clock",
 		     (long long)b.st_atim.tv_sec - now);
 	CHECK(b.st_mtim.tv_sec == 1200000000, "UTIME_OMIT mtime changed by a UTIME_NOW atime");
+	{
+		struct timespec bad1[2] = { { 1, 1000000000 }, { 1, 0 } }, bad2[2] = { { 1, 0 }, { 1, -1 } };
+		struct stat c;
+
+		EXPECT_ERR(utimensat(AT_FDCWD, "f", bad1, 0), EINVAL);
+		EXPECT_ERR(utimensat(AT_FDCWD, "f", bad2, 0), EINVAL);
+		TRY(stat("f", &c));
+		CHECK(!tscmp(c.st_atim, b.st_atim) && !tscmp(c.st_mtim, b.st_mtim),
+		      "a utimensat() that failed with EINVAL changed the times");
+	}
 	TRY(utimensat(AT_FDCWD, "f", NULL, 0));
 	TRY(stat("f", &b));
 	CHECK(b.st_mtim.tv_sec > 1200000000, "utimensat(NULL) did not set mtime to now");
@@ -1363,17 +1545,22 @@ static int t_time_y2038(void)
 	struct stat st;
 
 	TRY(mkfile("f", "x", 1));
-	TRY(utimensat(AT_FDCWD, "f", ts, 0));
-	TRY(stat("f", &st));
-	CHECK(st.st_atim.tv_sec == ts[0].tv_sec && st.st_mtim.tv_sec == ts[1].tv_sec,
-	      "timestamps in 2100 read back as %lld / %lld (32 bit truncation?)",
-	      (long long)st.st_atim.tv_sec, (long long)st.st_mtim.tv_sec);
+	if (utimensat(AT_FDCWD, "f", ts, 0)) {
+		CHECK(errno == EINVAL, "utimensat to 2100: %s", en(errno));
+		SOFT("the file system cannot store a timestamp in 2100 (EINVAL)");
+	} else {
+		TRY(stat("f", &st));
+		CHECK(st.st_atim.tv_sec == ts[0].tv_sec && st.st_mtim.tv_sec == ts[1].tv_sec,
+		      "timestamps in 2100 read back as %lld / %lld (32 bit truncation or clamping: an unsupported tv_sec must fail with EINVAL)",
+		      (long long)st.st_atim.tv_sec, (long long)st.st_mtim.tv_sec);
+	}
 	if (utimensat(AT_FDCWD, "f", old, 0) == 0) {
 		TRY(stat("f", &st));
-		if (st.st_mtim.tv_sec != -86400)
+		if (st.st_mtim.tv_sec != -86400)	/* XBD 4.19: before 1970 the relation to UTC is undefined */
 			SOFT("a 1969 timestamp reads back as %lld", (long long)st.st_mtim.tv_sec);
 	} else {
-		SOFT("pre-1970 timestamp rejected: %s", en(errno));
+		CHECK(errno == EINVAL, "utimensat to 1969: %s", en(errno));
+		SOFT("the file system cannot store a timestamp before 1970 (EINVAL)");
 	}
 	DONE();
 }
@@ -1396,6 +1583,12 @@ static int t_dir_mkdir(void)
 	TRY(mkdir("e/", 0755));
 	TRY(symlink("dangling", "l"));
 	EXPECT_ERR(mkdir("l", 0755), EEXIST);
+	/* Issue 8: S_ISVTX comes from mode too; a new directory is empty */
+	TRY(mkdir("v", 01777));
+	TRY(stat("v", &st));
+	CHECK((st.st_mode & 07777) == 01755, "mkdir 01777 under umask 022: mode %o, want 1755 (S_ISVTX from mode)",
+	      st.st_mode & 07777);
+	CHECK(count_entries("v", NULL, 0) == 0, "a new directory is not empty");
 	return R_PASS;
 }
 
@@ -1411,8 +1604,19 @@ static int t_dir_rmdir(void)
 	EXPECT_ERR(rmdir("f"), ENOTDIR);
 	TRY(mkdir("e", 0755));
 	EXPECT_ERR(rmdir("e/."), EINVAL);
-	EXPECT_ERR(unlink("e"), EPERM, EISDIR);
-	return R_PASS;
+	CHECK(rmdir("e/..") < 0, "rmdir with a final dot-dot succeeded");
+	TRY(symlink("e", "le"));
+	EXPECT_ERR(rmdir("le"), ENOTDIR);
+	errno = 0;
+	if (unlink("e") == 0) {
+		CHECK(geteuid() == 0, "unlink() of a directory succeeded without privileges");
+		SOFT("unlink() of a directory succeeded (allowed with privileges if the implementation supports it)");
+	} else if (errno == EISDIR) {
+		SOFT("unlink() of a directory fails with EISDIR (Linux, unlink(2); POSIX requires EPERM)");
+	} else {
+		CHECK(errno == EPERM, "unlink() of a directory failed with %s, want EPERM", en(errno));
+	}
+	DONE();
 }
 
 #define RD_N 600
@@ -1462,7 +1666,8 @@ static int t_dir_readdir_all(void)
 	closedir(d);
 	for (int i = 0; i < RD_N; i++)
 		CHECK(seen[i], "entry %d of %d not returned by readdir", i, RD_N);
-	CHECK(dot <= 1 && dotdot <= 1, "'.' returned %d times, '..' %d times", dot, dotdot);
+	CHECK(dot <= 1 && dotdot <= 1 && dot == dotdot, "'.' returned %d times, '..' %d times (both once or neither)", dot,
+	      dotdot);
 	return R_PASS;
 }
 
@@ -1527,6 +1732,7 @@ static int t_dir_seekdir(void)
 	ks[3] = n - 1;
 	for (int j = 0; j < 4; j++) {
 		seekdir(d, pos[ks[j]]);
+		CHECK(telldir(d) == pos[ks[j]], "telldir() right after seekdir(%ld) returned %ld", pos[ks[j]], telldir(d));
 		de = readdir(d);
 		CHECK(de && !strcmp(de->d_name, names[ks[j]]),
 		      "seekdir to the position of entry %d returned '%.30s', want '%.30s'", ks[j],
@@ -1582,7 +1788,7 @@ static int t_dir_chdir_getcwd(void)
 	CHECK(c.st_ino == h.st_ino, "'..' is not the parent");
 	TRY(rename("../sub", "../sub2"));
 	CHECK(getcwd(cwd, sizeof(cwd)), "getcwd after the cwd was renamed: %s", en(errno));
-	CHECK(!strcmp(cwd + hl, "/sub2"), "getcwd after rename returned %s", cwd);
+	CHECK(!strncmp(cwd, here, hl) && !strcmp(cwd + hl, "/sub2"), "getcwd after rename returned %s", cwd);
 	TRY(chdir(".."));
 	dfd = TRY(open("sub2", O_RDONLY | O_DIRECTORY));
 	TRY(fchdir(dfd));
@@ -1619,9 +1825,27 @@ static int t_link_basic(void)
 	EXPECT_ERR(link("nonexistent", "c"), ENOENT);
 	EXPECT_ERR(link("b", "nodir/c"), ENOENT);
 	EXPECT_ERR(link("b", "b/c"), ENOTDIR);
+	EXPECT_ERR(link("b", "c/"), ENOENT, ENOTDIR);
+	TRY(symlink("dangling", "dl"));
+	EXPECT_ERR(link("b", "dl"), EEXIST);
+	/* without AT_SYMLINK_FOLLOW the new link is to the symlink itself */
+	TRY(lstat("dl", &a));
+	if (linkat(AT_FDCWD, "dl", AT_FDCWD, "dl2", 0) == 0) {
+		TRY(lstat("dl2", &b));
+		CHECK(S_ISLNK(b.st_mode) && b.st_ino == a.st_ino, "linkat() without AT_SYMLINK_FOLLOW did not link the symlink itself");
+	} else {
+		CHECK(errno != ENOENT, "linkat() of a dangling symlink without AT_SYMLINK_FOLLOW followed it: ENOENT");
+		SOFT("hard link to a symlink: %s", en(errno));
+	}
 	TRY(mkdir("d", 0755));
-	EXPECT_ERR(link("d", "e"), EPERM);
-	return R_PASS;
+	errno = 0;
+	if (link("d", "e") == 0) {
+		CHECK(geteuid() == 0, "link() of a directory succeeded without privileges");
+		SOFT("link() of a directory succeeded (allowed with privileges if the implementation supports it)");
+	} else {
+		CHECK(errno == EPERM, "link() of a directory failed with %s, want EPERM", en(errno));
+	}
+	DONE();
 }
 
 static int t_symlink_basic(void)
@@ -1641,6 +1865,8 @@ static int t_symlink_basic(void)
 	TRY(mkfile("f", "hello", 5));
 	EXPECT_ERR(readlink("f", buf, sizeof(buf)), EINVAL);
 	EXPECT_ERR(readlink("nonexistent", buf, sizeof(buf)), ENOENT);
+	EXPECT_ERR(symlink("x", "new/"), ENOENT, ENOTDIR);
+	EXPECT_ERR(symlink("x", "f/"), ENOTDIR, EEXIST);	/* not ENOENT: "f" exists */
 	return R_PASS;
 }
 
@@ -1681,9 +1907,16 @@ static int t_symlink_long_target(void)
 		t[i] = '/';
 	t[4000] = 0;
 	if (symlink(t, "l")) {
-		if (errno == ENAMETOOLONG)
-			SKIP("4000 byte symlink target rejected");
-		FAIL("symlink with a 4000 byte target: %s", en(errno));
+		long sm;
+
+		CHECK(errno == ENAMETOOLONG, "symlink with a 4000 byte target: %s", en(errno));
+		errno = 0;
+		sm = pathconf(".", _PC_SYMLINK_MAX);
+		if (sm >= 0 && sm < 4000)
+			SKIP("SYMLINK_MAX is %ld", sm);
+		SOFT("a 4000 byte symlink target is rejected with ENAMETOOLONG, but pathconf(_PC_SYMLINK_MAX) reports %s",
+		     sm < 0 ? "no limit" : "a larger limit");
+		DONE();
 	}
 	k = readlink("l", r, sizeof(r));
 	CHECK(k == 4000 && !memcmp(r, t, 4000), "readlink of a 4000 byte target returned %zd", k);
@@ -1713,6 +1946,17 @@ static int t_rename_basic(void)
 	TRY(mkdir("d1", 0755));
 	TRY(rename("c", "d1/c"));
 	TRY(stat("d1/c", &b));
+	TRY(symlink("d1/c", "sl"));
+	TRY(rename("sl", "sl2"));
+	TRY(lstat("sl2", &b));
+	CHECK(S_ISLNK(b.st_mode), "renaming a symlink did not rename the symlink");
+	TRY(stat("d1/c", &b));
+	TRY(mkfile("t", "T", 1));
+	TRY(stat("t", &a));
+	TRY(rename("t", "sl2"));
+	TRY(lstat("sl2", &b));
+	CHECK(S_ISREG(b.st_mode) && b.st_ino == a.st_ino, "rename over a symlink did not replace the symlink");
+	CHECK(readfile("d1/c", x, 8) == 1 && x[0] == 'A', "rename over a symlink changed its target");
 	return R_PASS;
 }
 
@@ -1783,7 +2027,7 @@ static int t_rename_errors(void)
 	TRY(mkdir("d2", 0755));
 	TRY(mkdir("d/sub", 0755));
 	EXPECT_ERR(rename("d", "f"), ENOTDIR);
-	EXPECT_ERR(rename("f", "d"), EISDIR);
+	EXPECT_ERR(rename("f", "d2"), EISDIR);	/* d2 is empty: only EISDIR applies */
 	EXPECT_ERR(rename("d2", "e"), ENOTEMPTY, EEXIST);
 	EXPECT_ERR(rename("d", "d/sub/x"), EINVAL);
 	EXPECT_ERR(rename("d", "d/sub"), EINVAL);
@@ -1791,12 +2035,25 @@ static int t_rename_errors(void)
 	EXPECT_ERR(rename("f", "nodir/x"), ENOENT);
 	EXPECT_ERR(rename("f/", "g"), ENOTDIR);
 	EXPECT_ERR(rename("f", "f/x"), ENOTDIR);
-	EXPECT_ERR(rename(".", "x"), EINVAL, EBUSY);
-	EXPECT_ERR(rename("d/.", "x"), EINVAL, EBUSY);
+	EXPECT_ERR(rename(".", "x"), EINVAL, EBUSY);	/* "." is in use: the working directory */
+	EXPECT_ERR(rename("d/..", "x"), EINVAL, EBUSY);	/* so is "d/.." */
+	errno = 0;
+	CHECK(rename("d/.", "x") < 0, "rename of \"d/.\" succeeded");
+	if (errno == EBUSY)
+		SOFT("rename of a final dot component: EBUSY (Linux VFS; POSIX: EINVAL, d is not in use)");
+	else
+		CHECK(errno == EINVAL, "rename(\"d/.\") failed with %s, want EINVAL", en(errno));
+	/* trailing slashes on new (Issue 8) */
+	EXPECT_ERR(rename("f", "g/"), ENOTDIR);
+	EXPECT_ERR(rename("f", "e/f/"), ENOTDIR);
+	if (rename("d2", "d3/") == 0) {
+		SOFT("rename(dir, \"new/\") succeeded; POSIX requires failure when new is no existing directory (Linux allows it)");
+		TRY(rename("d3", "d2"));
+	}
 	TRY(stat("d/sub", &st));
 	TRY(stat("e/f", &st));
 	TRY(stat("f", &st));
-	return R_PASS;
+	DONE();
 }
 
 static int t_rename_renameat2(void)
@@ -1842,7 +2099,13 @@ static int t_perm_chmod(void)
 	CHECK((st.st_mode & 07777) == 0640, "fchmod 0640: mode %o", st.st_mode & 07777);
 	TRY(chmod("f", 04755));
 	TRY(stat("f", &st));
-	CHECK((st.st_mode & 07777) == 04755, "chmod 04755 by the owner: mode %o", st.st_mode & 07777);
+	CHECK((st.st_mode & 0777) == 0755, "chmod 04755 by the owner: mode %o", st.st_mode & 07777);
+	if (!(st.st_mode & S_ISUID))	/* implementation-defined restrictions may ignore it */
+		SOFT("chmod 04755 by the owner ignored S_ISUID");
+	TRY(chmod("f", S_IFDIR | 0644));
+	TRY(stat("f", &st));
+	CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0644, "chmod(S_IFDIR | 0644) did not ignore the file type bits: mode %o",
+	      st.st_mode);
 	TRY(mkdir("d", 0755));
 	TRY(chmod("d", 01777));
 	TRY(stat("d", &st));
@@ -1929,7 +2192,8 @@ static int t_perm_chown_unpriv(void)
 	TRY(chown("f", geteuid(), getegid()));
 	TRY(chmod("f", 06755));
 	TRY(stat("f", &st));
-	CHECK((st.st_mode & 07777) == 06755, "chmod 06755 by the owner: mode %o", st.st_mode & 07777);
+	if (!(st.st_mode & (S_ISUID | S_ISGID)))
+		SKIP("chmod 06755 kept neither S_ISUID nor S_ISGID (implementation-defined)");
 	TRY(chown("f", geteuid(), getegid()));
 	TRY(stat("f", &st));
 	CHECK(!(st.st_mode & (S_ISUID | S_ISGID)), "unprivileged chown kept S_ISUID/S_ISGID (mode %o)",
@@ -1991,15 +2255,25 @@ static int t_perm_sticky(void)
 	TRY(chown("s/other", NOBODY2, NOBODY2));
 	TRY(mkfile("s/mine", "x", 1));
 	TRY(chown("s/mine", NOBODY, NOBODY));
+	TRY(mkfile("s/mine2", "x", 1));
+	TRY(chown("s/mine2", NOBODY, NOBODY));
 	TRY(mkdir("w", 0777));
 	TRY(chmod("w", 0777));
 	TRY(mkfile("w/other", "x", 1));
 	TRY(chown("w/other", NOBODY2, NOBODY2));
+	TRY(mkdir("t", 0777));
+	TRY(chmod("t", 01777));
+	TRY(mkfile("t/other", "x", 1));
+	TRY(chown("t/other", NOBODY2, NOBODY2));
+	TRY(chown("t", NOBODY, NOBODY));
 	NEED_UNPRIV();
 	EXPECT_ERR(unlink("s/other"), EPERM, EACCES);
 	EXPECT_ERR(rename("s/other", "s/x"), EPERM, EACCES);
+	EXPECT_ERR(rename("s/mine2", "s/other"), EPERM, EACCES);
 	TRY(unlink("s/mine"));
 	TRY(unlink("w/other"));
+	CHECK(unlink("t/other") == 0, "the owner of a sticky directory cannot remove another user's file in it: %s",
+	      en(errno));
 	return R_PASS;
 }
 
@@ -2052,6 +2326,8 @@ static int t_special_fifo(void)
 	w = TRY(open("p", O_WRONLY));
 	CHECK(write(w, "abc", 3) == 3, "write to the FIFO");
 	CHECK(read(r, b, 4) == 3 && !memcmp(b, "abc", 3), "read from the FIFO");
+	TRY(symlink("dangling", "l"));
+	EXPECT_ERR(mkfifo("l", 0644), EEXIST);
 	return R_PASS;
 }
 
@@ -2074,6 +2350,14 @@ static int t_special_unix_socket(void)
 	CHECK(write(c, "ping", 4) == 4 && read(a, b, 8) == 4 && !memcmp(b, "ping", 4), "socket data");
 	s2 = TRY(socket(AF_UNIX, SOCK_STREAM, 0));
 	EXPECT_ERR(bind(s2, (struct sockaddr *)&sa, sizeof(sa)), EADDRINUSE);
+	/* Issue 8: any existing name, also a symlink, is an address in use */
+	TRY(mkfile("f", "x", 1));
+	TRY(symlink("dangling", "l"));
+	strcpy(sa.sun_path, "f");
+	EXPECT_ERR(bind(s2, (struct sockaddr *)&sa, sizeof(sa)), EADDRINUSE);
+	strcpy(sa.sun_path, "l");
+	EXPECT_ERR(bind(s2, (struct sockaddr *)&sa, sizeof(sa)), EADDRINUSE);
+	CHECK(lstat("dangling", &st) < 0, "bind() to a dangling symlink created its target");
 	return R_PASS;
 }
 
@@ -2109,14 +2393,15 @@ static int t_seek_data_hole(void)
 	fd = TRY(open("f", O_CREAT | O_RDWR | O_TRUNC, 0644));
 	CHECK(write(fd, b, 4096) == 4096, "write");
 	r = lseek(fd, 0, SEEK_DATA);
-	if (r < 0 && errno == EINVAL)
-		SKIP("SEEK_DATA not supported");
+	CHECK(r >= 0 || errno != EINVAL, "SEEK_DATA rejected with EINVAL: POSIX.1-2024 requires SEEK_DATA and SEEK_HOLE");
 	CHECK(r == 0, "SEEK_DATA from 0 on a fully written file returned %lld", (long long)r);
 	r = lseek(fd, 0, SEEK_HOLE);
 	CHECK(r == 4096, "SEEK_HOLE from 0 on a fully written 4096 byte file returned %lld", (long long)r);
 	EXPECT_ERR(lseek(fd, 4096, SEEK_DATA), ENXIO);
 	EXPECT_ERR(lseek(fd, 4096, SEEK_HOLE), ENXIO);
 	EXPECT_ERR(lseek(fd, 100000, SEEK_DATA), ENXIO);
+	CHECK(lseek(fd, 0, SEEK_CUR) == 4096, "a failed SEEK_DATA/SEEK_HOLE moved the file offset to %lld",
+	      (long long)lseek(fd, 0, SEEK_CUR));
 	CHECK(pwrite(fd, "b", 1, 1 << 20) == 1, "pwrite");
 	r = lseek(fd, 8192, SEEK_DATA);
 	CHECK(r >= 8192 && r <= (1 << 20), "SEEK_DATA from 8192 returned %lld, want 8192..1048576", (long long)r);
@@ -2188,43 +2473,47 @@ const struct test local_tests[] = {
 	{ "open.enoent", t_open_enoent, 0, "XSH open() ERRORS [ENOENT]", F("open"),
 	  "A missing path component or an empty path fails with ENOENT." },
 	{ "open.excl", t_open_excl, 0, "XSH open() O_EXCL", F("open"),
-	  "O_CREAT|O_EXCL fails with EEXIST if the name exists, also for a symlink regardless of its target." },
+	  "O_CREAT|O_EXCL fails with EEXIST if the name exists, also for a symlink regardless of its target (for a directory EISDIR applies too)." },
 	{ "open.creat_existing", t_open_creat_existing, 0, "XSH open() O_CREAT", F("open"),
 	  "O_CREAT on an existing file has no effect except as noted under O_EXCL: size and mode stay." },
-	{ "open.creat_rdonly_mode", t_open_creat_rdonly_mode, 0, "XSH open() ERRORS [EACCES]", F("open"),
+	{ "open.creat_rdonly_mode", t_open_creat_rdonly_mode, 0, "XSH open() O_CREAT, [EACCES]", F("open"),
 	  "Creating a file needs write permission on the directory only; the new file's mode does not restrict the creating open." },
 	{ "open.trunc", t_open_trunc, 0, "XSH open() O_TRUNC", F("open"),
-	  "O_TRUNC truncates to 0 and marks st_mtime and st_ctime for update." },
+	  "O_TRUNC truncates to 0, keeps mode and owner, and marks st_mtime and st_ctime for update." },
 	{ "open.trunc_empty_times", t_open_trunc_empty, 0, "XSH open() O_TRUNC", F("open"),
 	  "If O_TRUNC is set and the file existed, open() marks st_mtime and st_ctime even if it was already empty." },
 	{ "create.umask", t_create_umask, 0, "XSH open(), mkdir(), umask()", F("umask"),
 	  "The permission bits of a new file or directory are the requested mode cleared by the umask." },
-	{ "create.owner", t_create_owner, 0, "XSH open() O_CREAT", F("open"),
+	{ "create.owner", t_create_owner, 0, "XSH open() O_CREAT, mkdir(), symlink(), mkfifo()", F("open"),
 	  "A new file's user ID is the process's effective user ID; its group is the effective group ID or the parent directory's." },
 	{ "open.enotdir", t_open_enotdir, 0, "XBD Pathname Resolution; XSH open() [ENOTDIR]", XBD4,
 	  "A non-directory as path prefix, or a trailing slash on a non-directory, fails with ENOTDIR." },
 	{ "open.dir_write", t_open_dir_write, 0, "XSH open() [EISDIR], read() [EISDIR]", F("open"),
-	  "Opening a directory for writing fails with EISDIR; read() on a directory fd fails with EISDIR." },
+	  "Opening a directory for writing fails with EISDIR; read() on a directory fd either works or fails with EISDIR (WARN if it works)." },
 	{ "open.flags", t_open_flags, 0, "XSH open() O_DIRECTORY, O_NOFOLLOW", F("open"),
 	  "O_DIRECTORY on a non-directory fails with ENOTDIR; O_NOFOLLOW on a symlink fails with ELOOP." },
 	{ "open.nametoolong", t_open_nametoolong, 0, "XSH open() [ENAMETOOLONG]; XBD <limits.h> NAME_MAX", F("open"),
-	  "A component longer than NAME_MAX fails with ENAMETOOLONG (with _POSIX_NO_TRUNC); exactly NAME_MAX works." },
-	{ "perm.eacces", t_perm_eacces, 0, "XBD File Access Permissions, Directory Protection", XBD4,
+	  "A component longer than NAME_MAX fails with ENAMETOOLONG (stat() may say ENOENT); exactly NAME_MAX works." },
+	{ "open.creat_slash", t_open_creat_slash, 0, "XSH open() [ENOENT], [ENOTDIR]", F("open"),
+	  "O_CREAT on a path with a trailing slash fails with ENOENT or ENOTDIR (not ENOENT if the name exists) and creates nothing (Linux: EISDIR, WARN)." },
+	{ "open.eilseq", t_open_eilseq, 0, "XSH open(), mkdir() [EILSEQ]", F("open"),
+	  "A name that is not a portable filename is created or refused with EILSEQ, no other error; a refused name does not exist." },
+	{ "perm.eacces", t_perm_eacces, 0, "XBD File Access Permissions; XSH open(), truncate(), unlink(), mkdir(), rename(), stat() [EACCES]", XBD4,
 	  "Read/write/search permission bits are enforced for opens, creation, removal and lookup." },
 	{ "rw.basic", t_rw_basic, 0, "XSH write(), read()", F("write"),
 	  "Data written is returned by a later read, also after close and reopen and after unaligned overwrites." },
 	{ "rw.eof", t_rw_eof, 0, "XSH read() DESCRIPTION", F("read"),
 	  "A read at or past EOF returns 0; a read crossing EOF returns only the bytes before EOF." },
 	{ "rw.offsets", t_rw_offsets, 0, "XSH lseek(), pread(), pwrite(), dup()", F("lseek"),
-	  "write advances the offset; pread/pwrite do not; dup()ed fds share it; negative results fail with EINVAL." },
+	  "write advances the offset; pread/pwrite do not; dup()ed fds share it; a negative result or bad whence fails with EINVAL and leaves the offset." },
 	{ "rw.ebadf", t_rw_ebadf, 0, "XSH read(), write(), ftruncate() [EBADF]", F("write"),
 	  "Writing an O_RDONLY fd or reading an O_WRONLY fd fails with EBADF." },
 	{ "rw.zero_len_write", t_rw_zero_len_write, 0, "XSH write() DESCRIPTION", F("write"),
 	  "A write of 0 bytes to a regular file returns 0 and has no other results: no size or time change." },
-	{ "rw.hole", t_rw_hole, 0, "XSH lseek(), write()", F("lseek"),
+	{ "rw.hole", t_rw_hole, 0, "XSH lseek(), read() DESCRIPTION", F("lseek"),
 	  "Data in a gap created by writing past EOF reads as zero until written." },
 	{ "rw.large_offset", t_rw_large_offset, 0, "XSH write(), XBD <sys/types.h> off_t", F("write"),
-	  "Offsets beyond 4 GiB are not truncated." },
+	  "Offsets beyond 4 GiB are not truncated; an offset beyond the maximum file size fails with EFBIG only (SKIP)." },
 	{ "rw.append", t_rw_append, 0, "XSH open() O_APPEND, write()", F("write"),
 	  "With O_APPEND the offset is set to EOF before each write; the offset afterwards is the new EOF." },
 	{ "rw.append_pwrite", t_rw_append_pwrite, 0, "XSH pwrite()", F("write"),
@@ -2234,36 +2523,36 @@ const struct test local_tests[] = {
 	{ "rw.append_atomic", t_rw_append_atomic, 0, "XSH write() O_APPEND", F("write"),
 	  "No intervening file modification between setting the offset to EOF and the write: concurrent appends never overwrite." },
 	{ "rw.atomic_overlap", t_rw_atomic_overlap, 0, "XSH 2.9.7 Thread Interactions with File Operations", XSH2,
-	  "read() and write() on regular files are atomic with respect to each other: no read sees half of a write." },
+	  "read() and write() on files are atomic with respect to each other: no read sees part of a concurrent write (WARN: ext4 and tmpfs tear too)." },
 	{ "rw.vectored", t_rw_vectored, 0, "XSH writev(), readv()", F("writev"),
-	  "writev gathers and readv scatters buffers in array order." },
+	  "writev gathers and readv scatters buffers in array order; a writev of only zero lengths returns 0 and does nothing." },
 	{ "rw.unlink_open", t_rw_unlink_open, 0, "XSH unlink(), rmdir()", F("unlink"),
-	  "An unlinked open file stays usable until closed; its name is gone, so the emptied directory can be removed." },
+	  "An unlinked file stays usable while open or mapped; its name is gone, so the emptied directory can be removed." },
 	{ "rw.rename_over_open", t_rw_rename_over_open, 0, "XSH rename()", F("rename"),
 	  "An open fd of a file replaced by rename() still refers to the old file." },
 	{ "rw.fsync", t_rw_fsync, 0, "XSH fsync(), fdatasync(), open() O_SYNC/O_DSYNC", F("fsync"),
-	  "fsync, fdatasync and synchronized writes succeed on regular files." },
+	  "fsync and O_SYNC writes succeed on regular files; fdatasync and O_DSYNC too, or EINVAL without synchronized I/O for the file (WARN)." },
 	{ "rw.dio_coherence", t_rw_dio_coherence, T_LINUX, "open(2) O_DIRECT", "man2/open.2.html",
 	  "O_DIRECT I/O and buffered I/O / mmap on the same file see each other's data." },
 	{ "rw.fsx", t_rw_fsx, 0, "XSH read(), write(), ftruncate(), mmap(), msync()", F("write"),
 	  "Random writes, truncates, mapped stores and reads always match a model of the file." },
 	{ "trunc.extend_zero", t_trunc_extend_zero, 0, "XSH ftruncate()", F("ftruncate"),
-	  "If the file was shorter, the extended area appears as if zero-filled." },
+	  "If the file was shorter, the extended area appears as if zero-filled; the file offset does not move." },
 	{ "trunc.shrink_extend_zero", t_trunc_shrink_extend_zero, 0, "XSH ftruncate()", F("ftruncate"),
-	  "Truncate down then up: the re-extended area is zero, also through an existing mapping." },
-	{ "trunc.shrink_write_beyond", t_trunc_shrink_write_beyond, 0, "XSH ftruncate(), write()", F("ftruncate"),
+	  "Truncate down then up: the re-extended area reads as zero; through a mapping kept across the size change it is unspecified (WARN)." },
+	{ "trunc.shrink_write_beyond", t_trunc_shrink_write_beyond, 0, "XSH ftruncate(), read() DESCRIPTION", F("ftruncate"),
 	  "After truncating, a write beyond EOF leaves the gap zero (no stale page cache contents)." },
 	{ "trunc.path", t_trunc_path, 0, "XSH truncate()", F("truncate"),
-	  "truncate() by path shrinks and zero-extends like ftruncate()." },
+	  "truncate() by path shrinks and zero-extends like ftruncate() and moves no open file offset." },
 	{ "trunc.errors", t_trunc_errors, 0, "XSH truncate(), ftruncate() ERRORS", F("truncate"),
-	  "Directory: EISDIR; negative length: EINVAL; fd not open for writing: EBADF or EINVAL." },
+	  "Directory: EISDIR; negative length or a FIFO: EINVAL; fd not open for writing: EBADF or EINVAL; a failed call leaves the file." },
 	{ "trunc.times", t_trunc_times, 0, "XSH ftruncate(), truncate()", F("ftruncate"),
-	  "Changing the size marks st_mtime and st_ctime for update." },
+	  "Every successful truncate()/ftruncate() marks st_mtime and st_ctime, also without a size change (Linux truncate(): only with one, WARN)." },
 	{ "mmap.coherence", t_mmap_coherence, 0, "XSH mmap() MAP_SHARED, msync()", F("mmap"),
 	  "Stores through MAP_SHARED change the file; write() is visible through the mapping (after MS_INVALIDATE at the latest)." },
 	{ "mmap.eof_zero", t_mmap_eof_zero, 0, "XSH mmap() DESCRIPTION, ftruncate()", F("mmap"),
 	  "The partial page at EOF is zero-filled and modified bytes beyond EOF are never written out." },
-	{ "mmap.eof_zero_nosync", t_mmap_eof_zero_nosync, 0, "XSH mmap(), ftruncate()", F("ftruncate"),
+	{ "mmap.eof_zero_nosync", t_mmap_eof_zero_nosync, 0, "XSH mmap(), ftruncate()", F("mmap"),
 	  "Bytes stored beyond EOF through a mapping must not appear when the file is extended (no msync in between)." },
 	{ "mmap.sigbus", t_mmap_sigbus, 0, "XSH mmap() DESCRIPTION [SIGBUS]", F("mmap"),
 	  "References to whole pages beyond the end of the object raise SIGBUS, also after a truncate." },
@@ -2272,59 +2561,59 @@ const struct test local_tests[] = {
 	{ "mmap.times", t_mmap_times, 0, "XSH mmap() DESCRIPTION", F("mmap"),
 	  "A store to MAP_SHARED|PROT_WRITE marks st_mtime and st_ctime by the next msync(MS_SYNC)." },
 	{ "stat.basic", t_stat_basic, 0, "XSH stat(), fstat(), lstat(); XBD <sys/stat.h>", F("stat"),
-	  "st_size, st_mode, st_nlink, st_ino, st_dev are consistent; a symlink's st_size is its target length." },
+	  "st_size, st_mode, st_nlink, st_ino, st_dev are consistent; a symlink's st_size is its target length and st_nlink 1." },
 	{ "stat.readdir_ino", t_stat_readdir_ino, 0, "XSH readdir(); XBD <dirent.h> d_ino", F("readdir"),
-	  "d_ino is the file serial number: it equals st_ino of the entry." },
+	  "d_ino is the file serial number: it equals st_ino of the entry, dot-dot included." },
 	{ "stat.readdir_dtype", t_stat_readdir_dtype, T_LINUX, "readdir(3) d_type", "man3/readdir.3.html",
 	  "d_type, when not DT_UNKNOWN, matches the file type." },
 	{ "stat.nlink", t_stat_nlink, 0, "XSH link(), unlink(), rename()", F("link"),
-	  "link() increments and unlink() decrements st_nlink, visible through every name and fd." },
-	{ "stat.dir_nlink", t_stat_dir_nlink, T_LINUX, "inode(7) st_nlink", "man7/inode.7.html",
+	  "link() increments and unlink() decrements st_nlink, visible through every name and fd; 0 once the last name is gone." },
+	{ "stat.dir_nlink", t_stat_dir_nlink, T_LINUX, "find(1) -noleaf (Unix directory-link convention)", "man1/find.1.html",
 	  "Traditional directory link count: 2 plus the number of subdirectories." },
 	{ "stat.statvfs", t_stat_statvfs, 0, "XSH statvfs(), fstatvfs()", F("statvfs"),
-	  "statvfs returns sane block, file and name length values." },
+	  "statvfs() and fstatvfs() succeed and agree; values are checked where meaningful (whether all are meaningful is unspecified, WARN)." },
 	{ "time.create", t_time_create, 0, "XSH open() O_CREAT; XBD File Times Update", F("open"),
-	  "Creating a file marks its atime/mtime/ctime and the parent's mtime/ctime." },
+	  "Creating a file marks its atime, mtime and ctime and the parent's mtime and ctime." },
 	{ "time.write", t_time_write, 0, "XSH write(); XBD File Times Update", F("write"),
 	  "write() marks st_mtime and st_ctime; marked times are set by fstat at the latest, close() changes nothing." },
 	{ "time.read_atime", t_time_read_atime, 0, "XSH read(); XBD File Times Update", F("read"),
 	  "read() marks st_atime for update." },
-	{ "time.chmod_chown", t_time_chmod_chown, 0, "XSH chmod(), chown()", F("chmod"),
-	  "chmod() and chown() mark st_ctime, not st_mtime." },
+	{ "time.chmod_chown", t_time_chmod_chown, 0, "XSH chmod(), chown(); XBD File Times Update", F("chmod"),
+	  "chmod() and chown() mark st_ctime; marking st_mtime too would have to be documented (WARN)." },
 	{ "time.link_unlink", t_time_link_unlink, 0, "XSH link(), unlink()", F("link"),
 	  "link/unlink mark the file's st_ctime and the directory's st_mtime and st_ctime." },
 	{ "time.rename", t_time_rename, 0, "XSH rename()", F("rename"),
 	  "rename() marks st_mtime and st_ctime of each parent directory." },
 	{ "time.mkdir_rmdir_symlink", t_time_mkdir_rmdir_symlink, 0, "XSH mkdir(), rmdir(), symlink(), mkfifo()", F("mkdir"),
-	  "Creating or removing an entry marks the parent's st_mtime and st_ctime." },
+	  "Creating an entry marks the new file's atime, mtime and ctime and the parent's mtime and ctime; removing one marks the parent's." },
 	{ "time.utimens", t_time_utimens, 0, "XSH futimens(), utimensat()", F("futimens"),
-	  "Explicit times are stored (truncated to the fs granularity); UTIME_OMIT/UTIME_NOW/NULL work; st_ctime is marked." },
+	  "Explicit times are stored (truncated to the fs granularity); UTIME_OMIT/UTIME_NOW/NULL work; st_ctime is marked; a bad tv_nsec fails with EINVAL and changes nothing." },
 	{ "time.y2038", t_time_y2038, 0, "XBD <sys/types.h> time_t; XSH utimensat()", F("futimens"),
-	  "Timestamps after 2038 are stored without truncation." },
+	  "A timestamp after 2038 is stored exactly, or utimensat() fails with EINVAL (WARN); silent truncation or clamping fails." },
 	{ "dir.mkdir", t_dir_mkdir, 0, "XSH mkdir()", F("mkdir"),
-	  "mkdir honours the umask; existing name: EEXIST; non-directory prefix: ENOTDIR; missing prefix: ENOENT." },
+	  "mkdir honours the umask and takes S_ISVTX from mode; a new directory is empty; existing name: EEXIST; non-directory prefix: ENOTDIR; missing prefix: ENOENT." },
 	{ "dir.rmdir", t_dir_rmdir, 0, "XSH rmdir(), unlink()", F("rmdir"),
-	  "Non-empty: ENOTEMPTY or EEXIST; non-directory: ENOTDIR; last component dot: EINVAL; unlink of a directory fails." },
+	  "Non-empty: ENOTEMPTY or EEXIST; non-directory or symlink: ENOTDIR; dot: EINVAL; dot-dot fails; unlink() of a directory: EPERM (Linux EISDIR, WARN)." },
 	{ "dir.readdir_all", t_dir_readdir_all, 0, "XSH readdir()", F("readdir"),
-	  "readdir returns every entry exactly once, and dot and dot-dot at most once." },
+	  "readdir returns every entry exactly once, and dot and dot-dot either once each or not at all." },
 	{ "dir.rewinddir", t_dir_rewinddir, 0, "XSH rewinddir()", F("rewinddir"),
 	  "rewinddir makes the stream refer to the current state of the directory, as opendir would." },
 	{ "dir.seekdir", t_dir_seekdir, 0, "XSH seekdir(), telldir()", F("seekdir"),
-	  "seekdir to a telldir position continues with the entry that followed it." },
+	  "seekdir to a telldir position continues with the entry that followed it; telldir then returns that position." },
 	{ "dir.unlink_while_reading", t_dir_unlink_while_reading, 0, "XSH readdir()", F("readdir"),
 	  "Entries not removed or added since opendir are returned; removing returned entries must not skip others." },
 	{ "dir.chdir_getcwd", t_dir_chdir_getcwd, 0, "XSH chdir(), fchdir(), getcwd()", F("getcwd"),
 	  "chdir/fchdir change the cwd; getcwd returns its absolute path, also after the cwd was renamed." },
 	{ "link.basic", t_link_basic, 0, "XSH link()", F("link"),
-	  "A hard link is the same file; errors EEXIST, ENOENT, ENOTDIR; a link to a directory fails with EPERM." },
+	  "A hard link is the same file, also of a symlink itself; EEXIST also for a symlink; ENOENT, ENOTDIR, trailing slash; a link to a directory fails with EPERM." },
 	{ "symlink.basic", t_symlink_basic, 0, "XSH symlink(), readlink()", F("readlink"),
-	  "readlink returns the target without NUL, truncates to bufsize; non-symlink: EINVAL." },
+	  "readlink returns the target without NUL, truncates to bufsize; non-symlink: EINVAL; a trailing slash on the new name fails (not ENOENT if it exists)." },
 	{ "symlink.follow", t_symlink_follow, 0, "XBD Pathname Resolution", XBD4,
 	  "Symlinks are followed by open/stat; dangling: ENOENT; loops: ELOOP." },
 	{ "symlink.long_target", t_symlink_long_target, 0, "XSH symlink() [ENAMETOOLONG]", F("symlink"),
-	  "A long target (up to SYMLINK_MAX) is stored and read back unchanged." },
+	  "A long target is stored and read back unchanged; ENAMETOOLONG only beyond SYMLINK_MAX (WARN if pathconf says otherwise)." },
 	{ "rename.basic", t_rename_basic, 0, "XSH rename()", F("rename"),
-	  "rename keeps the file (same st_ino), replaces an existing target atomically; rename(x, x) is a no-op." },
+	  "rename keeps the file (same st_ino), replaces an existing target atomically; rename(x, x) is a no-op; symlinks are renamed and replaced, not followed." },
 	{ "rename.same_inode", t_rename_same_inode, 0, "XSH rename() DESCRIPTION", F("rename"),
 	  "If old and new are links to the same file, rename() returns success and performs no other action." },
 	{ "rename.dir", t_rename_dir, 0, "XSH rename()", F("rename"),
@@ -2332,33 +2621,33 @@ const struct test local_tests[] = {
 	{ "rename.dir_dotdot", t_rename_dir_dotdot, 0, "XSH rename(); XBD Pathname Resolution", F("rename"),
 	  "After moving a directory, its dot-dot refers to the new parent." },
 	{ "rename.errors", t_rename_errors, 0, "XSH rename() ERRORS", F("rename"),
-	  "dir->file ENOTDIR, file->dir EISDIR, non-empty target ENOTEMPTY/EEXIST, into own subtree EINVAL, dot EINVAL/EBUSY." },
+	  "dir->file ENOTDIR, file->dir EISDIR, non-empty target ENOTEMPTY/EEXIST, into own subtree EINVAL, final dot EINVAL (EBUSY for one in use; Linux EBUSY, WARN), trailing slash on new: fails." },
 	{ "rename.renameat2", t_rename_renameat2, T_LINUX, "rename(2) RENAME_NOREPLACE/EXCHANGE", "man2/rename.2.html",
 	  "RENAME_NOREPLACE fails with EEXIST; RENAME_EXCHANGE swaps atomically." },
 	{ "perm.chmod", t_perm_chmod, 0, "XSH chmod(), fchmod()", F("chmod"),
-	  "chmod sets all mode bits for the owner, follows symlinks; others get EPERM." },
+	  "chmod sets the permission bits and S_ISVTX on directories (S_ISUID may be ignored, WARN), ignores file-type bits, follows symlinks; others get EPERM." },
 	{ "perm.chmod_sgid_clear", t_perm_chmod_sgid_clear, T_ROOT, "XSH chmod()", F("chmod"),
 	  "Without privilege, S_ISGID is cleared when the file's group is not one of the process's groups." },
 	{ "perm.chown_root", t_perm_chown_root, T_ROOT, "XSH chown(), fchown(), lchown()", F("chown"),
 	  "chown/fchown change owner and group, -1 leaves one unchanged; lchown changes the symlink itself." },
 	{ "perm.chown_unpriv", t_perm_chown_unpriv, 0, "XSH chown() [EPERM]", F("chown"),
 	  "Without privilege, giving away a file fails with EPERM, and a successful chown clears S_ISUID/S_ISGID." },
-	{ "perm.write_kills_suid", t_perm_write_kills_suid, T_LINUX, "write(2), truncate(2)", "man2/write.2.html",
+	{ "perm.write_kills_suid", t_perm_write_kills_suid, T_LINUX, "chmod(2) (set-ID bits turned off on write), truncate(2)", "man2/chmod.2.html",
 	  "An unprivileged write or truncate clears S_ISUID (and S_ISGID of a group-executable file)." },
 	{ "perm.access", t_perm_access, 0, "XSH access()", F("access"),
 	  "access() reports R_OK/W_OK/X_OK/F_OK according to the mode and directory search permission." },
 	{ "perm.sticky", t_perm_sticky, T_ROOT, "XBD Directory Protection", XBD4,
-	  "In a sticky directory only the file's or directory's owner may remove or rename a file." },
+	  "In a writable S_ISVTX directory only the owner of the file or of the directory (or privilege) may remove or rename a file, also as rename's target: EPERM or EACCES." },
 	{ "perm.setgid_dir", t_perm_setgid_dir, T_LINUX, "open(2), mkdir(2) set-group-ID directories", "man2/open.2.html",
 	  "Files created in a set-gid directory get its group; subdirectories inherit S_ISGID." },
 	{ "special.fifo", t_special_fifo, 0, "XSH mkfifo(), open() [ENXIO]", F("mkfifo"),
-	  "mkfifo creates a FIFO that passes data; O_WRONLY|O_NONBLOCK without a reader fails with ENXIO." },
+	  "mkfifo creates a FIFO that passes data; a symlink name: EEXIST; O_WRONLY|O_NONBLOCK without a reader fails with ENXIO." },
 	{ "special.unix_socket", t_special_unix_socket, 0, "XSH bind(); XBD <sys/un.h>", F("bind"),
-	  "Binding an AF_UNIX socket creates a socket file; a second bind fails with EADDRINUSE." },
+	  "Binding an AF_UNIX socket creates a socket file; binding to any existing name, also a symlink, fails with EADDRINUSE." },
 	{ "special.o_tmpfile", t_special_o_tmpfile, T_LINUX, "open(2) O_TMPFILE", "man2/open.2.html",
 	  "An O_TMPFILE file is nameless until linkat() gives it a name." },
 	{ "seek.data_hole", t_seek_data_hole, 0, "XSH lseek() SEEK_DATA, SEEK_HOLE (Issue 8)", F("lseek"),
-	  "SEEK_DATA/SEEK_HOLE find data and holes; offsets at or past EOF fail with ENXIO." },
+	  "SEEK_DATA/SEEK_HOLE are supported and find data and holes; offsets at or past EOF fail with ENXIO and leave the offset." },
 	{ "alloc.posix_fallocate", t_alloc_posix_fallocate, 0, "XSH posix_fallocate()", F("posix_fallocate"),
 	  "posix_fallocate extends the size if needed, never shrinks, keeps data, new space reads as zero." },
 	{ "xattr.user", t_xattr_user, T_LINUX, "xattr(7)", "man7/xattr.7.html",
