@@ -262,6 +262,7 @@ struct peer_id {
 	uint64_t boot[2];
 	uint64_t dev;
 	uint64_t fstype;	/* statfs f_type */
+	uid_t euid;
 };
 #define FP_FUSE_MAGIC 0x65735546
 extern struct peer_id g_peer_id;
@@ -353,6 +354,16 @@ int r_exec(const char *p, int code, int ms);
 int r_mlock(int id, int lock);
 int r_mmap_private(int fd, size_t len, off_t off);
 off_t r_lseek(int fd, off_t off, int whence);
+int r_access(const char *p, int mode);
+/* a sub-process of node B (r_on()) takes on uid and gid u, g and no supplementary groups */
+int r_setid(uid_t u, gid_t g);
+/* a directory stream held open on node B: r_opendir() returns its id */
+int r_opendir(const char *p);
+int r_readdir_next(int id, int max, struct rdent **out);	/* up to max entries, 0 at the end */
+int r_rewinddir(int id);
+int r_closedir(int id);
+int r_dir_creat(int id, const char *name);	/* openat(dirfd(), name, O_CREAT | O_EXCL) */
+int r_dir_fstat(int id, struct stat *st);
 long r_extend_loop_send(int fd, int reclen, int parity, long count, int tag);
 long r_record_loop_send(const char *p, off_t off, off_t other, int reclen, long count, int kind, int tag);
 

@@ -41,7 +41,12 @@ Test groups, run in this order:
                    nodes extending the file at once without O_APPEND;
                    record locks on neighbouring records of one page;
                    SEEK_DATA and SEEK_HOLE after the other node's writes
-                   and truncate
+                   and truncate; a directory stream held open while the
+                   other node changes the directory, then rewinddir(); a
+                   directory removed while the other node holds it open or
+                   as its working directory; modes enforced by open() and
+                   access() on the other node, and set-id bits cleared by
+                   its chown()
     remote.lock_*, remote.flock*
                    two nodes: fcntl, OFD and flock() locks (see Locks)
     remote.mmap_*  two nodes: mappings against the other node's writes,
@@ -172,7 +177,9 @@ Useful options:
     -k                keep test directories
 
 Root runs the ownership and set-id tests; DAC tests then run as uid 65534,
-which needs allow_other on a FUSE mount.
+which needs allow_other on a FUSE mount.  remote.perm_enforced runs its
+checks on node B as uid 65534 too when node B is root (in a child of node B
+that drops its ids).
 
 Exit status: 0 no FAIL, 1 at least one FAIL, 2 setup error (including a
 peer that does not see the marker file node A wrote, or that serves the

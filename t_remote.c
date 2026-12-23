@@ -1481,6 +1481,313 @@ static int t_remote_seek_data(void)
 	return R_PASS;
 }
 
+/* ------------------------------------------------------------ coverage: directories, permissions */
+
+#define DS_N 1000
+#define DS_PAD "-padding-so-the-entries-need-several-getdents-calls"
+
+static void ds_name(char *b, size_t l, char c, int i)
+{
+	snprintf(b, l, "%c%04d" DS_PAD, c, i);
+}
+
+/* names in one pass of node B's stream: index i of o/n names, 0 not seen */
+struct ds_seen { int o[DS_N], n[DS_N], dot, dotdot, late, other; char first_other[64]; };
+
+static int ds_pass(int id, int max, struct ds_seen *s)
+{
+	struct rdent *de;
+	int k = r_readdir_next(id, max, &de);
+
+	for (int i = 0; i < k; i++) {
+		const char *nm = de[i].name;
+		int idx = atoi(nm + 1);
+
+		if (!strcmp(nm, "."))
+			s->dot++;
+		else if (!strcmp(nm, ".."))
+			s->dotdot++;
+		else if (!strcmp(nm, "late"))
+			s->late++;
+		else if ((nm[0] == 'o' || nm[0] == 'n') && idx >= 0 && idx < DS_N)
+			(nm[0] == 'o' ? s->o : s->n)[idx]++;
+		else if (!s->other++)
+			snprintf(s->first_other, sizeof(s->first_other), "%s", nm);
+	}
+	free(de);
+	return k;
+}
+
+static int ds_rest(int id, struct ds_seen *s)
+{
+	int k;
+
+	while ((k = ds_pass(id, 256, s)) > 0)
+		;
+	return k;
+}
+
+/*
+ * A directory stream held open on node B while node A changes the
+ * directory.  The entries that stay must come exactly once in that pass;
+ * after rewinddir() the stream must show the directory as it is now.
+ */
+static int t_remote_readdir_stream(void)
+{
+	struct ds_seen s;
+	char nm[128], p[160];
+	int id, k;
+
+	TRY(mkdir("d", 0755));
+	for (int i = 0; i < DS_N; i++) {
+		ds_name(nm, sizeof(nm), 'o', i);
+		snprintf(p, sizeof(p), "d/%s", nm);
+		TRY(mkfile(p, "", 0));
+	}
+	id = r_opendir("d");
+	CHECK(id >= 0, "node B opendir: %s", en(errno));
+	memset(&s, 0, sizeof(s));
+	k = ds_pass(id, DS_N / 4, &s);
+	CHECK(k == DS_N / 4, "node B's first readdir()s returned %d entries, want %d", k, DS_N / 4);
+
+	/* node A removes the first half of the names and adds as many new ones */
+	for (int i = 0; i < DS_N / 2; i++) {
+		ds_name(nm, sizeof(nm), 'o', i);
+		snprintf(p, sizeof(p), "d/%s", nm);
+		TRY(unlink(p));
+		ds_name(nm, sizeof(nm), 'n', i);
+		snprintf(p, sizeof(p), "d/%s", nm);
+		TRY(mkfile(p, "", 0));
+	}
+	CHECK(ds_rest(id, &s) == 0, "node B readdir: %s", en(errno));
+	for (int i = DS_N / 2; i < DS_N; i++) {
+		ds_name(nm, sizeof(nm), 'o', i);
+		CHECK(s.o[i], "node B's readdir() pass, during which node A changed other names, skipped %.5s..., which was in the directory all along",
+		      nm);
+		if (s.o[i] > 1)
+			SOFT("node B's readdir() pass returned %.5s... %d times while node A changed other names", nm, s.o[i]);
+	}
+	CHECK(s.dot <= 1 && s.dotdot <= 1, "node B's readdir() pass returned . %d and .. %d times, want once", s.dot,
+	      s.dotdot);
+
+	/* rewinddir(): the stream shows the directory as it is now */
+	for (int round = 0; round < 2; round++) {
+		if (round) {	/* once more, after node B read the whole directory */
+			TRY(mkfile("d/late", "", 0));
+			ds_name(nm, sizeof(nm), 'o', DS_N / 2);
+			snprintf(p, sizeof(p), "d/%s", nm);
+			TRY(unlink(p));
+		}
+		CHECK(!r_rewinddir(id), "node B rewinddir: %s", en(errno));
+		memset(&s, 0, sizeof(s));
+		CHECK(ds_rest(id, &s) == 0, "node B readdir after rewinddir: %s", en(errno));
+		for (int i = 0; i < DS_N; i++) {
+			bool gone = i < DS_N / 2 || (round && i == DS_N / 2);
+
+			ds_name(nm, sizeof(nm), 'o', i);
+			CHECK(!gone || !s.o[i], "after rewinddir() node B's stream still lists %.5s..., which node A had removed: rewinddir() must show the directory's current state",
+			      nm);
+			CHECK(gone || s.o[i] == 1, "after rewinddir() node B's stream lists %.5s... %d times, want once",
+			      nm, s.o[i]);
+			ds_name(nm, sizeof(nm), 'n', i);
+			CHECK(i >= DS_N / 2 || s.n[i] == 1, "after rewinddir() node B's stream lists %.5s..., which node A had created, %d times, want once",
+			      nm, s.n[i]);
+		}
+		CHECK(!round || s.late == 1, "after rewinddir() node B's stream lists \"late\", which node A created after node B read the whole directory, %d times, want once",
+		      s.late);
+		CHECK(!s.other, "after rewinddir() node B's stream lists %d names nobody created, the first \"%s\"", s.other,
+		      s.first_other);
+		CHECK(s.dot <= 1 && s.dotdot <= 1, "after rewinddir() node B's stream lists . %d and .. %d times, want once",
+		      s.dot, s.dotdot);
+	}
+	r_closedir(id);
+	DONE();
+}
+
+/* the removed directory held through ld: no new entries, an empty stream */
+static int rmdir_held_local(DIR *ld, const char *who)
+{
+	struct dirent *de;
+	struct stat st;
+	int f;
+
+	f = openat(dirfd(ld), "new", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	CHECK(f < 0, "node A created an entry in the directory %s removed (rmdir: no new entries may be created)",
+	      who);
+	rewinddir(ld);
+	errno = 0;
+	de = readdir(ld);
+	CHECK(!de, "after %s removed the directory node A held open, readdir() after rewinddir() returns \"%s\" (rmdir: dot and dot-dot are removed before rmdir() returns)",
+	      who, de->d_name);
+	CHECK(!fstat(dirfd(ld), &st), "fstat of the directory node A holds open, which %s removed: %s", who,
+	      en(errno));
+	return R_PASS;
+}
+
+static int rmdir_cwd(void *arg)
+{
+	DIR *d;
+
+	(void)arg;
+	TRY(chdir("c"));
+	if (r_rmdir("c")) {	/* g_rdir is the test directory: "c" is the same one */
+		CHECK(errno == EBUSY, "node B rmdir of node A's working directory: %s", en(errno));
+		addmsg("node B's rmdir of node A's working directory failed with EBUSY (allowed)");
+		return R_PASS;
+	}
+	d = opendir(".");
+	CHECK(d, "opendir of node A's working directory, which node B removed: %s", en(errno));
+	return rmdir_held_local(d, "node B (node A's working directory)");
+}
+
+static int t_remote_rmdir_open(void)
+{
+	struct rdent *de;
+	struct stat st;
+	DIR *ld;
+	int id, k;
+
+	/* node B holds it open, node A removes it */
+	TRY(mkdir("d", 0755));
+	id = r_opendir("d");
+	CHECK(id >= 0, "node B opendir: %s", en(errno));
+	CHECK(r_readdir_next(id, 16, &de) >= 0, "node B readdir: %s", en(errno));
+	free(de);
+	if (rmdir("d")) {
+		CHECK(errno == EBUSY, "node A rmdir of the empty directory node B holds open: %s", en(errno));
+		SOFT("node A's rmdir of the directory node B holds open failed with EBUSY (allowed)");
+		r_closedir(id);
+		DONE();
+	}
+	k = r_dir_creat(id, "new");
+	CHECK(k < 0, "node B created an entry in the directory node A removed (rmdir: no new entries may be created)");
+	CHECK(!r_rewinddir(id), "node B rewinddir: %s", en(errno));
+	k = r_readdir_next(id, 16, &de);
+	CHECK(k <= 0, "after node A removed the directory node B holds open, node B's readdir() after rewinddir() returns \"%s\" (rmdir: dot and dot-dot are removed before rmdir() returns)",
+	      de[0].name);
+	free(de);
+	CHECK(!r_dir_fstat(id, &st), "fstat of the directory node B holds open, which node A removed: %s (it is not removed until the last reference is closed)",
+	      en(errno));
+	CHECK(!r_closedir(id), "node B closedir: %s", en(errno));
+	EXPECT_ERR(stat("d", &st), ENOENT);
+
+	/* node A holds it open, node B removes it */
+	TRY(mkdir("e", 0755));
+	ld = opendir("e");
+	CHECK(ld, "opendir: %s", en(errno));
+	while (readdir(ld))
+		;
+	if (r_rmdir("e")) {
+		CHECK(errno == EBUSY, "node B rmdir of the empty directory node A holds open: %s", en(errno));
+		SOFT("node B's rmdir of the directory node A holds open failed with EBUSY (allowed)");
+	} else if (rmdir_held_local(ld, "node B") != R_PASS) {
+		return R_FAIL;
+	}
+	closedir(ld);
+
+	/* node A has it as its working directory, node B removes it */
+	TRY(mkdir("c", 0755));
+	if (in_child(rmdir_cwd, NULL) != R_PASS)
+		return R_FAIL;
+	DONE();
+}
+
+/* node B's checker: an unprivileged process, its uid in *uid; 0 node B itself, else its sub-process */
+static int perm_checker(uid_t *uid)
+{
+	struct stat st;
+	int sub;
+
+	*uid = g_peer_id.euid;
+	if (*uid)
+		return 0;
+	sub = r_fork(false);
+	if (sub <= 0)
+		return -1;
+	r_on(sub);
+	if (r_setid(NOBODY, NOBODY) || r_stat(".", &st)) {
+		r_on(0);
+		r_kill(sub, SIGKILL);
+		return -1;
+	}
+	*uid = NOBODY;
+	return sub;
+}
+
+/*
+ * Permissions set on node A are enforced on node B, not just shown by
+ * stat: at open, by access(), and set-id bits cleared by node B's chown.
+ * A descriptor opened before the chmod keeps working.
+ */
+static int t_remote_perm_enforced(void)
+{
+	struct stat st;
+	uid_t cu;
+	int sub, rf, r = R_PASS;
+
+	TRY(mkfile("f", "data", 4));
+	TRY(chmod("f", 0666));
+	sub = perm_checker(&cu);
+	if (sub < 0)
+		SKIP("node B runs as root and uid %d cannot use the test directory there (mount with allow_other)", NOBODY);
+	if (!geteuid())
+		TRY(chown("f", cu, NOBODY));
+
+#define PCHK(c, ...) do { if (!(c)) { setmsg(__VA_ARGS__); r = R_FAIL; goto out; } } while (0)
+#define PDENIED(x, what) do {						\
+	errno = 0;							\
+	int _k = (x);							\
+	PCHK(_k < 0 && errno == EACCES, "after node A's chmod %s node B's %s %s (%s), want EACCES", \
+	     what, #x, _k < 0 ? "failed" : "succeeded", en(errno));	\
+	if (_k >= 0 && strstr(#x, "open"))				\
+		r_close(_k);						\
+} while (0)
+	rf = r_open("f", O_RDWR, 0);
+	PCHK(rf >= 0, "node B open O_RDWR of a 0666 file: %s", en(errno));
+	TRY(chmod("f", 0));
+	PDENIED(r_open("f", O_RDONLY, 0), "0");
+	PDENIED(r_open("f", O_WRONLY, 0), "0");
+	PDENIED(r_access("f", R_OK), "0");
+	PCHK(r_pwrite(rf, "X", 1, 0) == 1, "after node A's chmod 0 node B cannot write through a descriptor it opened before: %s (permissions are checked at open)",
+	     en(errno));
+	r_close(rf);
+	TRY(chmod("f", 0444));
+	PDENIED(r_open("f", O_WRONLY, 0), "0444");
+	PDENIED(r_access("f", W_OK), "0444");
+	rf = r_open("f", O_RDONLY, 0);
+	PCHK(rf >= 0, "after node A's chmod 0444 node B cannot open it for reading: %s", en(errno));
+	r_close(rf);
+	TRY(chmod("f", 0666));
+	PDENIED(r_access("f", X_OK), "0666");
+	TRY(chmod("f", 0777));
+	PCHK(!r_access("f", X_OK), "after node A's chmod 0777 node B's access(X_OK) fails: %s", en(errno));
+
+	/* set-id bits: node B's chown by the unprivileged owner clears them */
+	TRY(stat("f", &st));
+	if (st.st_uid != cu) {
+		addmsg("set-id check skipped: node B's uid %u does not own the file (uid %u)", (unsigned)cu,
+		       (unsigned)st.st_uid);
+		goto out;
+	}
+	TRY(chmod("f", 06755));
+	TRY(stat("f", &st));
+	PCHK(st.st_mode & S_ISUID, "chmod 06755 on node A left mode 0%o", st.st_mode & 07777);
+	PCHK(!r_chown("f", -1, -1), "node B's chown(-1, -1) by the owner: %s", en(errno));
+	TRY(stat("f", &st));
+	PCHK(!(st.st_mode & (S_ISUID | S_ISGID)), "after node B's chown() by the unprivileged owner node A sees mode 0%o: S_ISUID and S_ISGID of an executable regular file shall be cleared",
+	     st.st_mode & 07777);
+out:
+	if (sub > 0) {
+		r_on(0);
+		r_kill(sub, SIGKILL);
+	}
+#undef PCHK
+#undef PDENIED
+	if (r != R_PASS)
+		return r;
+	DONE();
+}
+
 /* ------------------------------------------------------------ table */
 
 #define F(x) "functions/" x ".html"
@@ -1561,6 +1868,12 @@ const struct test remote_tests[] = {
 	  "Each node locks and rewrites only its own record of one page; neither ever finds a stale copy of its record (process-owned and OFD locks)." },
 	{ "remote.seek_data", t_remote_seek_data, T_REMOTE, "XSH lseek() SEEK_DATA, SEEK_HOLE [ENXIO]", F("lseek"),
 	  "SEEK_DATA never skips and SEEK_HOLE never lands in data the other node wrote, also after more writes and a truncate; at the size both fail with ENXIO." },
+	{ "remote.readdir_stream", t_remote_readdir_stream, T_REMOTE, "XSH readdir(), rewinddir()", F("rewinddir"),
+	  "A stream held open on one node keeps the entries the other node did not touch; after rewinddir() it shows the current directory." },
+	{ "remote.rmdir_open", t_remote_rmdir_open, T_REMOTE, "XSH rmdir() DESCRIPTION", F("rmdir"),
+	  "A directory removed while the other node holds it open or as its working directory takes no new entries and lists nothing, not even dot and dot-dot." },
+	{ "remote.perm_enforced", t_remote_perm_enforced, T_REMOTE, "XSH open() [EACCES], access(), chown()", F("chown"),
+	  "Modes set on one node are enforced by open() and access() on the other, an open descriptor keeps working, and the other node's chown() clears set-id bits." },
 };
 
 const int n_remote_tests = ARRAY_SIZE(remote_tests);

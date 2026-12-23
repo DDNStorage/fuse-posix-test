@@ -15,7 +15,7 @@
 
 #define RPC_MAGIC 0x46505031u
 #define RPC_NOTE 0x4650504eu	/* a note about a request (v[0]: NOTE_*) before its reply */
-#define RPC_VERSION 8		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 9		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -26,13 +26,16 @@ enum {
 	ROP_READDIR, ROP_LOCK, ROP_FLOCK, ROP_MMAP, ROP_MREAD, ROP_MWRITE,
 	ROP_MSYNC, ROP_MUNMAP, ROP_SETXATTR, ROP_GETXATTR, ROP_REMOVEXATTR,
 	ROP_IORW, ROP_COPY_RANGE, ROP_FALLOCATE, ROP_STATX, ROP_EXEC, ROP_MLOCK,
-	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL, ROP_LSEEK,
+	ROP_DUP, ROP_FORK, ROP_SUB, ROP_KILL, ROP_LSEEK, ROP_ACCESS, ROP_SETID,
+	ROP_DIR,
 	/* from here on the ops return -errno */
 	ROP_APPEND_LOOP, ROP_BLOCK_LOOP, ROP_WRITE_LOOP, ROP_COUNTER_LOOP,
 	ROP_OPEN_LOOP, ROP_RENAME_LOOP, ROP_READ_TORN, ROP_RACE_LOOP,
 	ROP_EXTEND_LOOP, ROP_RECORD_LOOP,
 };
 
+/* ROP_DIR: a[0] */
+enum { DOP_OPEN, DOP_READ, DOP_REWIND, DOP_CLOSE, DOP_CREAT, DOP_FSTAT };
 
 struct rreq {
 	uint32_t magic, op, seq, len;	/* len: payload bytes that follow */
@@ -221,6 +224,7 @@ static bool grow(unsigned char **b, size_t *cap, size_t need)
 /* ------------------------------------------------------------ server */
 
 static struct { void *p; size_t len; } s_maps[64];
+static DIR *s_dirs[16];
 static bool s_open[4096];
 static sigjmp_buf s_jb;
 
@@ -611,6 +615,11 @@ void serve(int in, int out, const char *root)
 					munmap(s_maps[i].p, s_maps[i].len);
 					s_maps[i].p = NULL;
 				}
+			for (int i = 0; i < 16; i++)
+				if (s_dirs[i]) {
+					closedir(s_dirs[i]);
+					s_dirs[i] = NULL;
+				}
 			break;
 		case ROP_OPEN:
 			SV(open(q.p1, of_from_p(q.a[0]), (mode_t)q.a[1]));
@@ -751,6 +760,93 @@ void serve(int in, int out, const char *root)
 		case ROP_LSEEK:
 			SV(lseek(q.a[0], q.a[1], q.a[2]));
 			break;
+		case ROP_ACCESS:
+			SV(faccessat(AT_FDCWD, q.p1, q.a[0], 0));
+			break;
+		case ROP_SETID:
+			if (!s_is_sub) {	/* the server itself keeps its ids */
+				ret = -1;
+				e = EPERM;
+				break;
+			}
+			SV(setgroups(0, NULL));
+			if (!ret)
+				SV(setresgid(q.a[1], q.a[1], q.a[1]));
+			if (!ret)
+				SV(setresuid(q.a[0], q.a[0], q.a[0]));
+			break;
+		case ROP_DIR: {
+			int64_t i = q.a[1];
+			struct dirent *de;
+			struct stat st;
+
+			if (q.a[0] == DOP_OPEN) {
+				for (i = 0; i < 16 && s_dirs[i]; i++)
+					;
+				if (i == 16) {
+					ret = -1;
+					e = EMFILE;
+				} else if (!(s_dirs[i] = opendir(q.p1))) {
+					ret = -1;
+					e = errno;
+				} else {
+					ret = i;
+				}
+				break;
+			}
+			if (i < 0 || i >= 16 || !s_dirs[i]) {
+				ret = -1;
+				e = EBADF;
+				break;
+			}
+			switch (q.a[0]) {
+			case DOP_READ:
+				while (ret < q.a[2]) {
+					size_t nl;
+					uint64_t ino;
+
+					errno = 0;
+					if (!(de = readdir(s_dirs[i]))) {
+						if (errno) {
+							ret = -1;
+							e = errno;
+							olen = 0;
+						}
+						break;
+					}
+					nl = strlen(de->d_name) + 1;
+					ino = de->d_ino;
+					NEED_OB(olen + 9 + nl);
+					memcpy(ob + olen, &ino, 8);
+					ob[olen + 8] = de->d_type;
+					memcpy(ob + olen + 9, de->d_name, nl);
+					olen += 9 + nl;
+					ret++;
+				}
+				break;
+			case DOP_REWIND:
+				rewinddir(s_dirs[i]);
+				break;
+			case DOP_CLOSE:
+				SV(closedir(s_dirs[i]));
+				s_dirs[i] = NULL;
+				break;
+			case DOP_CREAT:
+				SV(openat(dirfd(s_dirs[i]), q.p2, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644));
+				if (ret >= 0 && ret < 4096)
+					s_open[ret] = true;
+				break;
+			case DOP_FSTAT:
+				SV(fstat(dirfd(s_dirs[i]), &st));
+				if (!ret)
+					st_to_v(&st, r.v);
+				break;
+			default:
+				ret = -1;
+				e = EINVAL;
+			}
+			break;
+		}
 		case ROP_DUP:
 			SV(dup(q.a[0]));
 			if (ret >= 0 && ret < 4096)
@@ -1365,6 +1461,7 @@ int peer_hello(char *info, size_t len)
 	}
 	g_peer_id.dev = r.v[5];
 	g_peer_id.fstype = r.v[3];
+	g_peer_id.euid = r.v[1];
 	g_peer_id.boot[0] = r.v[6];
 	g_peer_id.boot[1] = r.v[7];
 	snprintf(info, len, "host %s, pid %lld, euid %lld, page size %lld, fs magic 0x%llx",
@@ -1898,6 +1995,71 @@ off_t r_lseek(int fd, off_t off, int whence)
 	RQ(ROP_LSEEK);
 	q.a[0] = fd; q.a[1] = off; q.a[2] = whence;	/* SEEK_* are the same on every Linux */
 	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+int r_access(const char *p, int mode)
+{
+	RQ(ROP_ACCESS);
+	rpath(q.p1, p);
+	q.a[0] = mode;
+	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+int r_setid(uid_t u, gid_t g)
+{
+	RQ(ROP_SETID);
+	q.a[0] = u; q.a[1] = g;
+	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+static int64_t r_dirop(int op, int id, const char *p, const char *name, int64_t a2, void *out, size_t outmax,
+		       struct rrsp *rr)
+{
+	RQ(ROP_DIR);
+	q.a[0] = op; q.a[1] = id; q.a[2] = a2;
+	if (p)
+		rpath(q.p1, p);
+	if (name)
+		snprintf(q.p2, sizeof(q.p2), "%s", name);
+	return rcall(&q, NULL, 0, out, outmax, rr ? rr : &r);
+}
+
+int r_opendir(const char *p) { return r_dirop(DOP_OPEN, 0, p, NULL, 0, NULL, 0, NULL); }
+int r_rewinddir(int id) { return r_dirop(DOP_REWIND, id, NULL, NULL, 0, NULL, 0, NULL); }
+int r_closedir(int id) { return r_dirop(DOP_CLOSE, id, NULL, NULL, 0, NULL, 0, NULL); }
+int r_dir_creat(int id, const char *name) { return r_dirop(DOP_CREAT, id, NULL, name, 0, NULL, 0, NULL); }
+
+int r_dir_fstat(int id, struct stat *st)
+{
+	struct rrsp r;
+	int64_t ret = r_dirop(DOP_FSTAT, id, NULL, NULL, 0, NULL, 0, &r);
+
+	if (!ret)
+		v_to_st(r.v, st);
+	return ret;
+}
+
+int r_readdir_next(int id, int max, struct rdent **out)
+{
+	unsigned char *b = malloc(RPC_MAXDATA);
+	struct rrsp r;
+	int64_t n = b ? r_dirop(DOP_READ, id, NULL, NULL, max, b, RPC_MAXDATA, &r) : -1;
+	size_t off = 0;
+
+	*out = NULL;
+	if (n < 0) {
+		free(b);
+		return -1;
+	}
+	*out = calloc(n + 1, sizeof(**out));
+	for (int64_t i = 0; i < n && off < r.len; i++) {
+		memcpy(&(*out)[i].ino, b + off, 8);
+		(*out)[i].type = b[off + 8];
+		snprintf((*out)[i].name, sizeof((*out)[i].name), "%s", (char *)b + off + 9);
+		off += 9 + strlen((char *)b + off + 9) + 1;
+	}
+	free(b);
+	return n;
 }
 
 long r_extend_loop_send(int fd, int reclen, int parity, long count, int tag)
