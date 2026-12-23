@@ -1057,8 +1057,16 @@ static uint32_t next_seq(void)
 	return ((uint32_t)getpid() << 16) | (++g_ctr & 0xffff);
 }
 
+static char g_spec[PATH_MAX], g_rbin[PATH_MAX];
+static pid_t g_peer_pid = -1;	/* the local server or the ssh client, -1 over TCP */
+
 int peer_connect(const char *spec, const char *rbin)
 {
+	if (spec != g_spec) {
+		snprintf(g_spec, sizeof(g_spec), "%s", spec);
+		snprintf(g_rbin, sizeof(g_rbin), "%s", rbin ? rbin : "");
+	}
+	g_peer_pid = -1;
 	if (!strncmp(spec, "tcp:", 4)) {
 		struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *ai;
 		char host[256], port[32];
@@ -1087,7 +1095,7 @@ int peer_connect(const char *spec, const char *rbin)
 		if (pipe(to) || pipe(from))
 			return -1;
 		fflush(NULL);
-		if (fork() == 0) {
+		if ((g_peer_pid = fork()) == 0) {
 			dup2(to[0], 0);
 			dup2(from[1], 1);
 			close(to[0]); close(to[1]); close(from[0]); close(from[1]);
@@ -1106,7 +1114,7 @@ int peer_connect(const char *spec, const char *rbin)
 		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
 			return -1;
 		fflush(NULL);
-		if (fork() == 0) {
+		if ((g_peer_pid = fork()) == 0) {
 			prctl(PR_SET_PDEATHSIG, SIGKILL);
 			close(sv[0]);
 			serve(sv[1], sv[1], spec);
@@ -1387,6 +1395,43 @@ int peer_reset(void)
 {
 	RQ(ROP_RESET);
 	return rcall(&q, NULL, 0, NULL, 0, &r);
+}
+
+/*
+ * Node B hangs (a call that never returns) or the connection broke: drop
+ * it and start a new node B the same way.  The old server is killed where
+ * it runs here (a second mount, or the ssh client); over TCP it ends once
+ * its call returns and it finds the connection closed.
+ */
+int peer_reconnect(void)
+{
+	char info[512];
+	int save = g_timeout, rc;
+
+	close(g_pin);
+	if (g_pout != g_pin)
+		close(g_pout);
+	g_pin = g_pout = -1;
+	if (g_peer_pid > 0) {
+		kill(g_peer_pid, SIGKILL);
+		waitpid(g_peer_pid, NULL, WNOHANG);
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(g_stash); i++)
+		free(g_stash[i].d);
+	memset(g_stash, 0, sizeof(g_stash));
+	memset(g_notes, 0, sizeof(g_notes));
+	g_sub = 0;
+	g_peer_dead = false;
+	if (peer_connect(g_spec, g_rbin[0] ? g_rbin : NULL))
+		goto dead;
+	g_timeout = 30;		/* a new node B answers at once, unless its mount hangs */
+	rc = peer_hello(info, sizeof(info));
+	g_timeout = save;
+	if (!rc)
+		return 0;
+dead:
+	g_peer_dead = true;
+	return -1;
 }
 
 int r_open(const char *p, int flags, mode_t mode)

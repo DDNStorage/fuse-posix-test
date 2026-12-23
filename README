@@ -30,6 +30,12 @@ when the other node writes is a WARN, not a FAIL: the two clocks, not the file
 system, may have put them in that order.  A time that does not change still
 fails.
 
+A node B that does not answer after a test (a call that never returns) is
+replaced: fuse_posix drops the connection, starts a new node B the same way
+and goes on once it sees the run's directory, up to 3 times a run.  The test
+during which it hung fails; after the third restart the remaining remote
+tests are skipped.
+
 Test groups, run in this order:
     remote.*       two nodes: data, size, names, attributes, fsx
     remote.lock_*, remote.flock*

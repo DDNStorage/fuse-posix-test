@@ -263,6 +263,7 @@ int r_note_wait(long seq, int what, int ms);
 bool r_running(void *seq);
 void boot_id(uint64_t id[2]);
 int peer_reset(void);
+int peer_reconnect(void);
 void serve(int in, int out, const char *root) __attribute__((noreturn));
 int listen_serve(const char *spec, const char *root);
 

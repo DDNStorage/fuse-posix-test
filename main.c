@@ -102,6 +102,38 @@ static const char *url_base(const struct test *t)
 	return !strncmp(t->ref, "man", 3) ? MAN_URL : POSIX_URL;
 }
 
+/*
+ * Node B did not answer: start a new one, up to 3 times a run, and check
+ * that it sees the run's directory.  0 it is back.
+ */
+static int peer_restart(char *msg, size_t ml)
+{
+	static int restarts;
+	struct stat st;
+	int save = g_timeout;
+
+	if (restarts == 3) {
+		snprintf(msg, ml, "node B was restarted 3 times already");
+		return -1;
+	}
+	restarts++;
+	snprintf(g_rdir, sizeof(g_rdir), "%s", g_relbase);
+	if (peer_reconnect()) {
+		snprintf(msg, ml, "a new node B did not start");
+		return -1;
+	}
+	g_timeout = 30;
+	if (r_stat(".marker", &st)) {
+		snprintf(msg, ml, "a new node B cannot see %s/.marker: %s", g_relbase, en(errno));
+		g_timeout = save;
+		g_peer_dead = true;
+		return -1;
+	}
+	g_timeout = save;
+	snprintf(msg, ml, "a new node B was started (%d of 3)", restarts);
+	return 0;
+}
+
 static int run_one(const struct test *t, struct result *res)
 {
 	char dir[PATH_MAX], buf[sizeof(int) + sizeof(g_msg)];
@@ -195,9 +227,12 @@ static int run_one(const struct test *t, struct result *res)
 		r = R_FAIL;
 	}
 	if ((t->flags & T_REMOTE) && g_have_peer && !g_peer_dead && peer_reset()) {
-		g_peer_dead = true;
-		strncat(res->msg, " [peer lost, remaining remote tests skipped]",
-			sizeof(res->msg) - strlen(res->msg) - 1);
+		char m[256];
+		int k = peer_restart(m, sizeof(m));
+		size_t l = strlen(res->msg);
+
+		snprintf(res->msg + l, sizeof(res->msg) - l, " [node B did not answer after the test: %s%s]", m,
+			 k ? ", remaining remote tests skipped" : "");
 	}
 	if (!g_keep)
 		rm_rf(dir);
