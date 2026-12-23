@@ -88,7 +88,8 @@ Locks (t_lock.c):
                a waiter killed while it waits leaves nothing behind
     restart    with SA_RESTART the wait goes on [Linux]
     deadlock   crossed write locks and two upgrading readers: EDEADLK
-               (optional in POSIX: WARN when only a signal ends the wait)
+               (optional in POSIX: WARN when only a signal ends the wait,
+               or when the older waiter gets EDEADLK instead)
     exec       locks survive exec unless exec closes a descriptor of the
                file (FD_CLOEXEC); an OFD lock goes with its last descriptor
     ofd_life   OFD conflicts (EAGAIN, also with the caller's own process

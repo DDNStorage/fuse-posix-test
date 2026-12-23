@@ -1684,6 +1684,23 @@ static int sc_deadlock(void)
 			FAIL("%s and %s %s: %s's F_SETLKW for %s was granted while %s holds a lock there",
 			     NA, NB, what, NA, rg(b, 10), NB);
 		}
+		if (res.e == EINTR && r_done(seq)) {
+			/* the lock manager broke the cycle at the older wait, B's, instead */
+			long rb = r_lock_wait(seq, NULL);
+
+			CHECK(rb, "%s and %s %s: %s's F_SETLKW for %s was granted while a process on %s holds a lock there",
+			      NA, NB, what, NB, rg(a, 10), NA);
+			CHECK(errno == EDEADLK, "%s and %s %s: %s's F_SETLKW failed with %s, want EDEADLK or waiting",
+			      NA, NB, what, NB, en(errno));
+			SOFT("%s and %s %s: %s's older wait failed with EDEADLK, not %s's F_SETLKW that closed the cycle (POSIX describes EDEADLK for the caller that would sleep)",
+			     NA, NB, what, NB, NA);
+			kill(c, SIGKILL);
+			waitpid(c, &st, 0);
+			close(to[1]);
+			close(from[0]);
+			TRY(r_lock(bf, RL_SETLK, F_UNLCK, 0, 0, NULL));
+			continue;
+		}
 		if (res.e == EINTR)
 			SOFT("%s and %s %s: the deadlock was not detected (EDEADLK is optional), %s slept until a signal",
 			     NA, NB, what, NA);
