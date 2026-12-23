@@ -469,6 +469,9 @@ int main(int argc, char **argv)
 		r_close(fd);
 		if (peer_same_mount(real))
 			return 2;
+		if (!peer_clock())
+			printf("  clocks : node B %+.1f ms from node A (+-%.1f ms)%s\n", g_clock_off * 1e3, g_clock_err * 1e3,
+			       clocks_differ() ? ", more than the timestamp delay: cross-node time order is a WARN" : "");
 	}
 	printf("  euid %u%s, page size %ld, timestamp delay %d ms, fsx ops %d, seed %u (-s to repeat)\n\n",
 	       geteuid(), geteuid() ? " (root-only tests skipped)" : "", g_ps, g_tsdelay_ms, g_fsx_ops, g_seed);

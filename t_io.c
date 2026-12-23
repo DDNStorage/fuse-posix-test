@@ -1151,7 +1151,7 @@ static int riopath(int m, bool direct)
 	      rb[d], d, nm, (long long)woff, wlen);
 	TRY(fstat(pf, &s1));
 	snprintf(what, sizeof(what), "node A fstat after node B's %s write", nm);
-	TS_NEWER(s0, s1, st_mtim, what);
+	TS_NEWER_X(s0, s1, st_mtim, what);
 
 	fill_rnd(b, xlen);
 	k = r_iorw(m, rf, b, xlen, xoff, true);

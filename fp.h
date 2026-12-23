@@ -116,6 +116,20 @@ int errin(int e, const int *l, int n);
 		FAIL("%s: " #f " not updated (" TSF " -> " TSF ")",	\
 		     what, TSA((a).f), TSA((b).f));			\
 } while (0)
+/*
+ * The same where a and b may come from different nodes' clocks: a time that
+ * went backwards by less than the clocks' offset is no proof (WARN); one that
+ * did not change at all still fails.
+ */
+#define TS_NEWER_X(a, b, f, what) do {					\
+	int _c = tscmp((b).f, (a).f);					\
+	if (_c < 0 && clocks_differ())					\
+		SOFT("%s: " #f " went backwards (" TSF " -> " TSF "), but the nodes' clocks are %+.1f ms apart (+-%.1f)", \
+		     what, TSA((a).f), TSA((b).f), g_clock_off * 1e3, g_clock_err * 1e3); \
+	else if (_c <= 0)						\
+		FAIL("%s: " #f " not updated (" TSF " -> " TSF ")",	\
+		     what, TSA((a).f), TSA((b).f));			\
+} while (0)
 #define TS_SAME(a, b, f, what) do {					\
 	if (tscmp((b).f, (a).f) != 0)					\
 		FAIL("%s: " #f " changed (" TSF " -> " TSF ")",		\
@@ -235,6 +249,10 @@ struct peer_id {
 	uint64_t dev;
 };
 extern struct peer_id g_peer_id;
+/* node B's CLOCK_REALTIME minus node A's, and its uncertainty, in seconds (peer_clock()) */
+extern double g_clock_off, g_clock_err;
+int peer_clock(void);
+bool clocks_differ(void);
 int peer_hello(char *info, size_t len);
 /* notes node B sends about a request before its reply, see r_note_wait() */
 enum { NOTE_ASLEEP = 1, NOTE_RUNNING };

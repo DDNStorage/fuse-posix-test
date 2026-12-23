@@ -1038,8 +1038,8 @@ static int t_remote_mtime_coherence(void)
 	rw = TRY(r_open("f", O_WRONLY, 0));
 	CHECK(r_pwrite(rw, "c", 1, 60) == 1, "node B pwrite: %s", en(errno));
 	TRY(fstat(lf, &lb));
-	TS_NEWER(la, lb, st_mtim, "node A fstat after node B's write");
-	TS_NEWER(la, lb, st_ctim, "node A fstat after node B's write");
+	TS_NEWER_X(la, lb, st_mtim, "node A fstat after node B's write");
+	TS_NEWER_X(la, lb, st_ctim, "node A fstat after node B's write");
 	DONE();
 }
 

@@ -569,6 +569,7 @@ void serve(int in, int out, const char *root)
 		}
 		switch (q.op) {
 		case ROP_HELLO: {
+			struct timespec ts;
 			struct statfs sf;
 			struct stat st;
 			uint64_t bid[2];
@@ -586,6 +587,8 @@ void serve(int in, int out, const char *root)
 			boot_id(bid);
 			r.v[6] = bid[0];
 			r.v[7] = bid[1];
+			clock_gettime(CLOCK_REALTIME, &ts);
+			r.v[8] = ts.tv_sec * 1000000000LL + ts.tv_nsec;
 			gethostname(h, sizeof(h) - 1);
 			NEED_OB(sizeof(h));
 			olen = strlen(h);
@@ -1339,6 +1342,44 @@ int peer_hello(char *info, size_t len)
 		 host, (long long)r.v[0], (long long)r.v[1], (long long)r.v[2],
 		 (long long)r.v[3]);
 	return 0;
+}
+
+double g_clock_off, g_clock_err;
+
+static double realtime(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* node B's clock against this one's: the tightest of 5 round trips */
+int peer_clock(void)
+{
+	g_clock_err = 1e9;
+	for (int i = 0; i < 5; i++) {
+		char h[256];
+		double t0, t1, tb;
+		RQ(ROP_HELLO);
+
+		t0 = realtime();
+		if (rcall(&q, NULL, 0, h, sizeof(h), &r) < 0)
+			return -1;
+		t1 = realtime();
+		tb = r.v[8] / 1e9;
+		if ((t1 - t0) / 2 < g_clock_err) {
+			g_clock_err = (t1 - t0) / 2;
+			g_clock_off = tb - (t0 + t1) / 2;
+		}
+	}
+	return 0;
+}
+
+/* the clocks may be further apart than the timestamp delay between two steps of a test */
+bool clocks_differ(void)
+{
+	return g_have_peer && (g_clock_off < 0 ? -g_clock_off : g_clock_off) + g_clock_err >= g_tsdelay_ms / 1000.0;
 }
 
 int peer_reset(void)
