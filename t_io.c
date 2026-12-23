@@ -1464,7 +1464,7 @@ static int t_remote_exec_etxtbsy(void)
 	unsigned char *self = load_file("/proc/self/exe", &n);
 	long seq, r;
 	pid_t pid;
-	int fd, rf;
+	int fd, rf, k;
 
 	CHECK(self, "cannot read /proc/self/exe");
 	TRY(put_prog("prog", self, n));
@@ -1473,7 +1473,15 @@ static int t_remote_exec_etxtbsy(void)
 		return noexec_skip();
 	seq = r_exec_send("prog", 0, 3000);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	usleep(1000000);
+	k = r_note_wait(seq, NOTE_RUNNING, 5000);
+	if (k < 0) {
+		r = r_wait(seq, NULL);
+		if (r < 0 && (errno == ENOEXEC || errno == EACCES))
+			SKIP("node B cannot run node A's binary (%s)", en(errno));
+		FAIL("node B's run ended (%s) before it reported that the program runs", status_str(r));
+	}
+	if (!k)
+		SOFT("node B did not report within 5 s that the program runs, so node A's open may have come first");
 	fd = open("prog", O_WRONLY);
 	if (fd >= 0) {
 		SOFT("node A opened a program node B is running for writing (no ETXTBSY across nodes)");
