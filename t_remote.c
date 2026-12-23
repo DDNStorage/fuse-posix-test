@@ -400,10 +400,20 @@ static int t_remote_append_sequential(void)
 #define CR_N 500
 #define CR_L 128
 
+/* a loop op's result: its -errno, or a failed exchange with node B (errno) */
+static const char *loop_err(long r)
+{
+	return en(r == -1 && errno ? errno : -r);
+}
+
+/*
+ * The concurrent tests below send node B a loop and run node A's until node
+ * B's reply is there, so all of node B's loop runs while node A's does.
+ */
 static int t_remote_append_concurrent(void)
 {
 	struct stat st;
-	long seq, lr, rr;
+	long seq, lr, rr, runs;
 	int lf, rf, r;
 
 	close(TRY(open("f", O_CREAT | O_WRONLY | O_TRUNC, 0644)));
@@ -411,16 +421,21 @@ static int t_remote_append_concurrent(void)
 	rf = TRY(r_open("f", O_WRONLY | O_APPEND, 0));
 	seq = r_append_loop_send(rf, CR_N, CR_L, 1);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	lr = append_loop(lf, CR_N, CR_L, 0);
+	lr = append_run(lf, CR_N, CR_L, 0, r_running, &seq);
 	rr = r_wait(seq, NULL);
-	CHECK(lr == CR_N, "node A append loop: %s", en(-lr));
-	CHECK(rr == CR_N, "node B append loop: %s", en(errno));
-	r = verify_append("f", 2, CR_N, CR_L);
+	CHECK(lr >= CR_N, "node A append loop: %s", loop_err(lr));
+	CHECK(rr == CR_N, "node B append loop: %s", loop_err(rr));
+	r = verify_appends("f", 2, (long[]){ lr, rr }, CR_L, &runs);
 	if (r != R_PASS)
 		return r;
 	TRY(r_stat("f", &st));
-	CHECK(st.st_size == 2 * CR_N * CR_L, "node B sees size %lld, want %d", (long long)st.st_size, 2 * CR_N * CR_L);
-	return R_PASS;
+	CHECK(st.st_size == (lr + rr) * CR_L, "node B sees size %lld, want %ld", (long long)st.st_size,
+	      (lr + rr) * CR_L);
+	if (runs < 3)
+		SOFT("the nodes' appends did not interleave (%ld runs of one node's records): the race was not tested",
+		     runs);
+	addmsg("node A %ld, node B %ld appends in %ld runs", lr, rr, runs);
+	DONE();
 }
 
 static int interleave(const char *name, long nb, long bs, long iters)
@@ -435,16 +450,16 @@ static int interleave(const char *name, long nb, long bs, long iters)
 	rf = TRY(r_open(name, O_RDWR, 0));
 	seq = r_block_loop_send(rf, nb, bs, 1, iters, 0x80);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	lr = block_loop(lf, nb, bs, 0, iters, 0x10);
+	lr = block_run(lf, nb, bs, 0, iters, 0x10, r_running, &seq);
 	rr = r_wait(seq, NULL);
-	CHECK(lr == iters, "node A write loop: %s", en(-lr));
-	CHECK(rr == iters, "node B write loop: %s", en(errno));
+	CHECK(lr >= iters, "node A write loop: %s", loop_err(lr));
+	CHECK(rr == iters, "node B write loop: %s", loop_err(rr));
 	for (int node = 0; node < 2; node++) {
 		ssize_t k = node ? r_pread_full(rf, b, n, 0) : pread_full(lf, b, n, 0);
 
 		CHECK(k == (ssize_t)n, "node %c reads %zd bytes, want %zu", "AB"[node], k, n);
 		for (long blk = 0; blk < nb; blk++) {
-			int want = ((blk & 1 ? 0x80 : 0x10) + iters - 1) & 0xff;
+			int want = (blk & 1 ? 0x80 + rr - 1 : 0x10 + lr - 1) & 0xff;
 			long d = first_not(b + blk * bs, want, bs);
 
 			if (d >= 0)
@@ -476,10 +491,10 @@ static int t_remote_same_range_concurrent(void)
 	rf = TRY(r_open("f", O_RDWR, 0));
 	seq = r_write_loop_send(rf, 0, len, 40, 'R');
 	CHECK(seq >= 0, "send: %s", en(errno));
-	lr = write_loop(lf, 0, len, 40, 'L');
+	lr = write_run(lf, 0, len, 40, 'L', r_running, &seq);
 	rr = r_wait(seq, NULL);
-	CHECK(lr == 40, "node A write loop: %s", en(-lr));
-	CHECK(rr == 40, "node B write loop: %s", en(errno));
+	CHECK(lr >= 40, "node A write loop: %s", loop_err(lr));
+	CHECK(rr == 40, "node B write loop: %s", loop_err(rr));
 	for (int node = 0; node < 2; node++) {
 		ssize_t k = node ? r_pread_full(rf, b, len, 0) : pread_full(lf, b, len, 0);
 		long d;
@@ -685,7 +700,16 @@ static int t_remote_rename_atomic(void)
 	CHECK(v[2] == 0, "node B read a wrong size %lld times", (long long)v[2]);
 	seq = r_rename_loop_send("rtmp", "target", 1500);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	n = open_loop("target", 1400, 8, &en_, &ot, &bad);
+	n = en_ = ot = bad = 0;
+	do {
+		long e1, o1, b1;
+
+		n += open_loop("target", 50, 8, &e1, &o1, &b1);
+		en_ += e1;
+		bad += b1;
+		if (o1 && !ot)
+			ot = o1;
+	} while (!ot && r_running(&seq));
 	renames = r_wait(seq, NULL);
 	CHECK(renames > 0, "node B rename loop: %s", en(errno));
 	CHECK(en_ == 0, "node A got ENOENT %ld times in %ld opens while node B renamed %ld files over the target",
@@ -791,24 +815,38 @@ static int t_remote_readdir_coherence(void)
 	DONE();
 }
 
+/*
+ * Node B gets its request about half a round trip after it was sent: node A
+ * starts its own call at a random point of one round trip, so that either
+ * node can come first.  One node winning every round: the race never met.
+ */
 static int excl_race(bool use_mkdir, int rounds)
 {
 	int both = 0, none = 0, a = 0, b = 0;
 	char first[32] = "";
+	double rtt = 0;
 
+	for (int i = 0; i < 5; i++) {
+		double t = now_s();
+
+		TRY(r_getpid());
+		rtt += (now_s() - t) / 5;
+	}
 	for (int i = 0; i < rounds; i++) {
 		char n[32];
 		long seq, rr;
 		int lr, le, re;
 
 		snprintf(n, sizeof(n), "%c%d", use_mkdir ? 'd' : 'f', i);
-		if (use_mkdir) {
+		if (use_mkdir)
 			seq = r_mkdir_send(n, 0755);
-			lr = mkdir(n, 0755);
-		} else {
+		else
 			seq = r_open_send(n, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		usleep(rnd() % ((long)(rtt * 1e6) + 1));
+		if (use_mkdir)
+			lr = mkdir(n, 0755);
+		else
 			lr = open(n, O_CREAT | O_EXCL | O_WRONLY, 0644);
-		}
 		le = errno;
 		rr = r_wait(seq, NULL);
 		re = errno;
@@ -832,15 +870,18 @@ static int excl_race(bool use_mkdir, int rounds)
 	CHECK(!both, "%d of %d %s races were won by BOTH nodes (first: %s)", both, rounds,
 	      use_mkdir ? "mkdir" : "O_CREAT|O_EXCL", first);
 	CHECK(!none, "%d of %d %s races were won by neither node", none, rounds, use_mkdir ? "mkdir" : "O_CREAT|O_EXCL");
+	if (!a || !b)
+		SOFT("node %c won all %d %s races (round trip %.2f ms): the requests never met, so the race was not tested",
+		     a ? 'A' : 'B', rounds, use_mkdir ? "mkdir" : "O_CREAT|O_EXCL", rtt * 1000);
 	addmsg("%s: node A won %d, node B won %d", use_mkdir ? "mkdir" : "O_EXCL", a, b);
-	return R_PASS;
+	DONE();
 }
 
 static int t_remote_excl_race(void)
 {
 	int r = excl_race(false, 300);
 
-	if (r != R_PASS)
+	if (r == R_FAIL)
 		return r;
 	return excl_race(true, 300);
 }

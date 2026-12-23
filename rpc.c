@@ -15,7 +15,7 @@
 
 #define RPC_MAGIC 0x46505031u
 #define RPC_NOTE 0x4650504eu	/* a note about a request (v[0]: NOTE_*) before its reply */
-#define RPC_VERSION 6		/* bump when ops change: both nodes must match */
+#define RPC_VERSION 7		/* bump when ops change: both nodes must match */
 #define RPC_MAXDATA (16u << 20)
 
 enum {
@@ -909,9 +909,13 @@ void serve(int in, int out, const char *root)
 		case ROP_WRITE_LOOP:
 			ret = write_loop(q.a[0], q.a[1], q.a[2], q.a[3], q.a[4]);
 			break;
-		case ROP_COUNTER_LOOP:
-			ret = counter_loop(q.p1, q.a[0], q.a[1]);
+		case ROP_COUNTER_LOOP: {
+			long busy;
+
+			ret = counter_run(q.p1, q.a[0], q.a[1], NULL, NULL, &busy);
+			r.v[0] = busy;
 			break;
+		}
 		case ROP_OPEN_LOOP: {
 			long a, b, c;
 
@@ -1269,6 +1273,11 @@ static int64_t rcall(struct rreq *q, const void *in, size_t inlen, void *out,
 		     size_t outmax, struct rrsp *r)
 {
 	return rwait(rsend(q, in, inlen), out, outmax, r);
+}
+
+bool r_running(void *seq)
+{
+	return !r_done(*(long *)seq);
 }
 
 /*

@@ -412,24 +412,31 @@ static const char *loop_err(long r)
 	return en(r == -1 && errno ? errno : -r);
 }
 
+/* node A increments until node B's N increments are done, so that all of them race with node A's */
 static int counter(int kind)
 {
 	const long N = 200;
 	char b[17] = { 0 };
-	long seq, lr, rr, v;
+	long seq, lr, rr, v, busy;
+	int64_t bv[16];
 
 	TRY(mkfile("ctr", "0               ", 16));
 	seq = r_counter_loop_send("ctr", N, kind);
 	CHECK(seq >= 0, "send: %s", en(errno));
-	lr = counter_loop("ctr", N, kind);
-	rr = r_wait(seq, NULL);
-	CHECK(lr == N, "node A loop: %s", loop_err(lr));
+	lr = counter_run("ctr", N, kind, r_running, &seq, &busy);
+	rr = r_wait(seq, bv);
+	CHECK(lr >= N, "node A loop: %s", loop_err(lr));
 	CHECK(rr == N, "node B loop: %s", loop_err(rr));
 	CHECK(readfile("ctr", b, 16) == 16, "read counter");
 	v = strtol(b, NULL, 10);
-	CHECK(v == 2 * N, "counter is %ld after %ld locked increments on each node, want %ld: lost updates (%s locks or data coherence broken across nodes)",
-	      v, N, 2 * N, kind ? "flock" : "fcntl");
-	return R_PASS;
+	CHECK(v == lr + rr, "counter is %ld after %ld locked increments on node A and %ld on node B, want %ld: lost updates (%s locks or data coherence broken across nodes)",
+	      v, lr, rr, lr + rr, kind ? "flock" : "fcntl");
+	if (!busy && !bv[0])
+		SOFT("neither node ever found the lock held by the other in %ld and %ld increments: the loops did not contend",
+		     lr, rr);
+	addmsg("node A %ld, node B %ld increments; the lock was busy %ld and %lld times", lr, rr, busy,
+	       (long long)bv[0]);
+	DONE();
 }
 
 static int t_remote_lock_counter(void)
@@ -2313,13 +2320,24 @@ static int sc_model(void)
 
 /* ------------------------------------------------------------ counters */
 
-/* two processes on each side increment a counter under kind locks (0 fcntl, 1 flock, 2 OFD) */
+static bool either_running(void *p)
+{
+	long *s = p;
+
+	return r_running(&s[0]) || r_running(&s[1]);
+}
+
+/*
+ * two processes on each side increment a counter under kind locks (0 fcntl,
+ * 1 flock, 2 OFD); this process goes on until both of B's are done
+ */
 static int count4(int kind)
 {
 	static const char *const kn[] = { "fcntl", "flock", "OFD" };
 	const long N = 100;
 	char b[17] = { 0 };
-	long s1, s2, la, v, r;
+	long s1, s2, la, v, r, busy, bbusy = 0, ss[2];
+	int64_t bv[16];
 	int b2, old, st;
 	pid_t c;
 
@@ -2334,19 +2352,26 @@ static int count4(int kind)
 	c = fork();
 	if (c == 0)
 		_exit(counter_loop("ctr", N, kind) == N ? 0 : 1);
-	la = counter_loop("ctr", N, kind);
+	ss[0] = s1;
+	ss[1] = s2;
+	la = counter_run("ctr", N, kind, either_running, ss, &busy);
 	waitpid(c, &st, 0);
-	CHECK(la == N, "%s's %s loop: %s", NA, kn[kind], loop_err(la));
+	CHECK(la >= N, "%s's %s loop: %s", NA, kn[kind], loop_err(la));
 	CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "the second process on %s failed its %s loop", NA, kn[kind]);
-	r = r_wait(s1, NULL);
+	r = r_wait(s1, bv);
 	CHECK(r == N, "%s's %s loop: %s", NB, kn[kind], loop_err(r));
-	r = r_wait(s2, NULL);
+	bbusy += bv[0];
+	r = r_wait(s2, bv);
 	CHECK(r == N, "the second process on %s failed its %s loop: %s", NB, kn[kind], loop_err(r));
+	bbusy += bv[0];
 	TRY(r_kill(b2, SIGKILL));
 	CHECK(readfile("ctr", b, 16) == 16, "read counter");
 	v = strtol(b, NULL, 10);
-	CHECK(v == 4 * N, "the counter is %ld after %ld %s-locked increments by each of two processes on %s and two on %s, want %ld: lost updates",
-	      v, N, kn[kind], NA, NB, 4 * N);
+	CHECK(v == la + 3 * N, "the counter is %ld after %ld %s-locked increments by one process on %s and %ld by each of the other three (one on %s, two on %s), want %ld: lost updates",
+	      v, la, kn[kind], NA, N, NA, NB, la + 3 * N);
+	if (!busy && !bbusy)
+		SOFT("%s: the processes on %s never found the lock held, nor did this one on %s: the loops did not contend",
+		     kn[kind], NB, NA);
 	return R_PASS;
 }
 

@@ -66,7 +66,10 @@ binary (same architecture).
 Each test runs in a forked child, in its own directory DIR/fuse_posix.PID/NAME.
 Remote operations run in a server process on node B; node A waits for each
 reply before its next call, so POSIX gives one answer: what a single system
-would return.  Concurrent tests run both nodes at once.  Lock tests also send
+would return.  Concurrent tests run both nodes at once: node A goes on until
+node B's loop has replied, so all of node B's loop overlaps node A's, and they
+WARN when the two never met (no lock contention, no interleaved appends, one
+node winning every O_EXCL or mkdir race).  Lock tests also send
 a blocking lock call to node B without waiting, so node A can release the lock
 meanwhile, and fork helper processes on node B (more lock owners) whose
 replies the server relays.

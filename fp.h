@@ -187,11 +187,20 @@ void intr_disarm(void);
 extern volatile sig_atomic_t g_intr_hits;
 int in_child(int (*fn)(void *), void *arg);
 
-/* loops run on both nodes at the same time; return count or -errno */
+/*
+ * Loops run on both nodes at the same time; return count or -errno.  The
+ * *_run forms go on past count while more(arg): node A passes r_running
+ * and node B's request, so that node B's whole run overlaps node A's.
+ */
+typedef bool (*more_fn)(void *arg);
 long append_loop(int fd, long n, int reclen, int id);
+long append_run(int fd, long n, int reclen, int id, more_fn more, void *arg);
 long block_loop(int fd, long nblocks, long bs, int parity, long iters, int tag);
+long block_run(int fd, long nblocks, long bs, int parity, long iters, int tag, more_fn more, void *arg);
 long write_loop(int fd, off_t off, size_t len, long count, int byte);
+long write_run(int fd, off_t off, size_t len, long count, int byte, more_fn more, void *arg);
 long counter_loop(const char *path, long count, int kind);
+long counter_run(const char *path, long count, int kind, more_fn more, void *arg, long *busy);
 long open_loop(const char *path, long ms, long expect_len,
 	       long *enoent, long *other, long *bad);
 long rename_loop(const char *prefix, const char *target, long ms);
@@ -201,6 +210,7 @@ long read_torn_loop(int fd, off_t off, size_t len, long ms, long *torn);
 enum { RL_STATX, RL_PWRITE, RL_PWRITE2 };
 long race_loop(int kind, int fd, const char *path, const char *stop, off_t off, size_t len, int byte, long ms);
 int verify_append(const char *path, int nw, long n, int reclen);
+int verify_appends(const char *path, int nw, const long *n, int reclen, long *runs);
 
 int fsx_run(bool two_nodes);
 
@@ -229,6 +239,8 @@ int peer_hello(char *info, size_t len);
 /* notes node B sends about a request before its reply, see r_note_wait() */
 enum { NOTE_ASLEEP = 1, NOTE_RUNNING };
 int r_note_wait(long seq, int what, int ms);
+/* a more_fn: request *(long *)seq has no reply yet */
+bool r_running(void *seq);
 void boot_id(uint64_t id[2]);
 int peer_reset(void);
 void serve(int in, int out, const char *root) __attribute__((noreturn));

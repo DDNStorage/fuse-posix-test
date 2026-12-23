@@ -351,11 +351,17 @@ int in_child(int (*fn)(void *), void *arg)
 
 long append_loop(int fd, long n, int reclen, int id)
 {
+	return append_run(fd, n, reclen, id, NULL, NULL);
+}
+
+long append_run(int fd, long n, int reclen, int id, more_fn more, void *arg)
+{
 	char rec[512];
+	long i;
 
 	if (reclen > (int)sizeof(rec) || reclen < 16)
 		return -EINVAL;
-	for (long i = 0; i < n; i++) {
+	for (i = 0; i < n || (more && more(arg)); i++) {
 		int k;
 
 		memset(rec, 'a' + id, reclen);
@@ -366,14 +372,20 @@ long append_loop(int fd, long n, int reclen, int id)
 		if (w != reclen)
 			return w < 0 ? -errno : -EIO;
 	}
-	return n;
+	return i;
 }
 
 long block_loop(int fd, long nblocks, long bs, int parity, long iters, int tag)
 {
-	char *b = malloc(bs);
+	return block_run(fd, nblocks, bs, parity, iters, tag, NULL, NULL);
+}
 
-	for (long it = 0; it < iters; it++) {
+long block_run(int fd, long nblocks, long bs, int parity, long iters, int tag, more_fn more, void *arg)
+{
+	char *b = malloc(bs);
+	long it;
+
+	for (it = 0; it < iters || (more && more(arg)); it++) {
 		memset(b, (tag + it) & 0xff, bs);
 		for (long k = parity; k < nblocks; k += 2) {
 			if (pwrite(fd, b, bs, k * bs) != bs) {
@@ -385,15 +397,21 @@ long block_loop(int fd, long nblocks, long bs, int parity, long iters, int tag)
 		}
 	}
 	free(b);
-	return iters;
+	return it;
 }
 
 long write_loop(int fd, off_t off, size_t len, long count, int byte)
 {
+	return write_run(fd, off, len, count, byte, NULL, NULL);
+}
+
+long write_run(int fd, off_t off, size_t len, long count, int byte, more_fn more, void *arg)
+{
 	char *b = malloc(len);
+	long i;
 
 	memset(b, byte, len);
-	for (long i = 0; i < count; i++) {
+	for (i = 0; i < count || (more && more(arg)); i++) {
 		if (pwrite(fd, b, len, off) != (ssize_t)len) {
 			int e = errno ? errno : EIO;
 
@@ -402,7 +420,7 @@ long write_loop(int fd, off_t off, size_t len, long count, int byte)
 		}
 	}
 	free(b);
-	return count;
+	return i;
 }
 
 /* 1: thread tid sleeps inside fcntl() or flock(); 0: not now; -1: /proc cannot tell */
@@ -526,32 +544,49 @@ void boot_id(uint64_t id[2])
 	id[0] = strtoull(hex, NULL, 16);
 }
 
+long counter_loop(const char *path, long count, int kind)
+{
+	return counter_run(path, count, kind, NULL, NULL, NULL);
+}
+
 /*
  * lock, read counter, increment, write, unlock; kind 0 fcntl, 1 flock, 2 OFD.
- * A lock wait ends after SAFE_MS at the latest: -EINTR.
+ * busy counts the increments that found the lock held (a try without
+ * waiting comes first): proof that the other side was in its loop too.  The
+ * increment sleeps between read and write, which widens the window for lost
+ * updates.  A lock wait ends after SAFE_MS at the latest: -EINTR.
  */
-long counter_loop(const char *path, long count, int kind)
+long counter_run(const char *path, long count, int kind, more_fn more, void *arg, long *busy)
 {
 	int fd = open(path, O_RDWR);
 	long i;
 
 	if (fd < 0)
 		return -errno;
-	for (i = 0; i < count; i++) {
+	if (busy)
+		*busy = 0;
+	for (i = 0; i < count || (more && more(arg)); i++) {
 		char b[24] = { 0 };
 		long v;
 		int r;
 
-		intr_arm(SAFE_MS, 0);
-		r = kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) :
-		    kind == 1 ? flock(fd, LOCK_EX) : ofd(fd, F_OFD_SETLKW, F_WRLCK, 0, 0);
-		intr_disarm();
+		r = kind == 0 ? lk(fd, F_SETLK, F_WRLCK, 0, 0) :
+		    kind == 1 ? flock(fd, LOCK_EX | LOCK_NB) : ofd(fd, F_OFD_SETLK, F_WRLCK, 0, 0);
+		if (r && (errno == EAGAIN || errno == EACCES || errno == EWOULDBLOCK)) {
+			if (busy)
+				(*busy)++;
+			intr_arm(SAFE_MS, 0);
+			r = kind == 0 ? lk(fd, F_SETLKW, F_WRLCK, 0, 0) :
+			    kind == 1 ? flock(fd, LOCK_EX) : ofd(fd, F_OFD_SETLKW, F_WRLCK, 0, 0);
+			intr_disarm();
+		}
 		if (r)
 			goto err;
 		if (pread(fd, b, 16, 0) < 0)
 			goto err;
 		v = strtol(b, NULL, 10);
 		snprintf(b, sizeof(b), "%-16ld", v + 1);
+		usleep(200);
 		if (pwrite(fd, b, 16, 0) != 16)
 			goto err;
 		if (kind == 0 ? lk(fd, F_SETLK, F_UNLCK, 0, 0) :
@@ -559,7 +594,7 @@ long counter_loop(const char *path, long count, int kind)
 			goto err;
 	}
 	close(fd);
-	return count;
+	return i;
 err:
 	i = errno ? -errno : -EIO;
 	close(fd);
@@ -664,15 +699,31 @@ long race_loop(int kind, int fd, const char *path, const char *stop, off_t off, 
 /* records written by append_loop() of nw writers must all be intact */
 int verify_append(const char *path, int nw, long n, int reclen)
 {
-	size_t want = (size_t)nw * n * reclen;
-	long next[16] = { 0 };
+	long ns[16];
+
+	for (int w = 0; w < nw && w < 16; w++)
+		ns[w] = n;
+	return verify_appends(path, nw, ns, reclen, NULL);
+}
+
+/* the same, writer w wrote n[w] records; runs: how many runs of one writer's records the file has */
+int verify_appends(const char *path, int nw, const long *n, int reclen, long *runs)
+{
+	long next[16] = { 0 }, total = 0;
+	int last = -1;
+	size_t want;
 	struct stat st;
 	char *b;
 
+	for (int w = 0; w < nw; w++)
+		total += n[w];
+	want = (size_t)total * reclen;
+	if (runs)
+		*runs = 0;
 	TRY(stat(path, &st));
 	CHECK((size_t)st.st_size == want,
-	      "size %lld after %d x %ld appends of %d bytes, want %zu: appends overwrote each other",
-	      (long long)st.st_size, nw, n, reclen, want);
+	      "size %lld after %ld appends of %d bytes by %d writers, want %zu: appends overwrote each other",
+	      (long long)st.st_size, total, reclen, nw, want);
 	b = malloc(want + 1);
 	CHECK(readfile(path, b, want + 1) == (ssize_t)want, "short read of %s", path);
 	for (size_t k = 0; k < want / reclen; k++) {
@@ -688,6 +739,9 @@ int verify_append(const char *path, int nw, long n, int reclen)
 			FAIL("writer %d: seq %ld at offset %zu where %ld was due (lost or reordered append)",
 			     w, i, k * reclen, next[w]);
 		next[w]++;
+		if (runs && w != last)
+			(*runs)++;
+		last = w;
 	}
 	free(b);
 	return R_PASS;
